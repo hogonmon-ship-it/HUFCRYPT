@@ -14,7 +14,7 @@ import arch
 import compressor
 import tester
 
-VERSION = "v0.1.5"
+VERSION = "v0.1.6"
 ENCRYPTED_FORMATS = ["huf6", "huf6m", "huf7", "huf7m"]
 
 # =====================================================================

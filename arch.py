@@ -29,6 +29,29 @@ def create_tzam(src_path, password, fmt="huf", comp="xz", quiet=False):
     tar_data = buf.getvalue()
     return create_tzam_from_tar(tar_data, password, fmt, comp, quiet)
 
+# --- ЗАЩИТА ОТ TAR SLIP ---
+def _safe_extract(tar, path="."):
+    """Безопасная распаковка tar с защитой от path traversal (Zip Slip)."""
+    abs_path = os.path.abspath(path)
+    for member in tar.getmembers():
+        # Запрещаем абсолютные пути и выходы за пределы папки (../)
+        member_path = os.path.abspath(os.path.join(path, member.name))
+        if not member_path.startswith(abs_path + os.sep) and member_path != abs_path:
+            raise ValueError(f"Path traversal attempt detected: {member.name}")
+            
+        # Запрещаем опасные симлинки/хардлинки
+        if member.issym() or member.islnk():
+            link_path = os.path.abspath(os.path.join(path, member.linkname))
+            if not link_path.startswith(abs_path + os.sep) and link_path != abs_path:
+                raise ValueError(f"Symlink traversal attempt detected: {member.name}")
+
+    # Для Python 3.12+ используем встроенный фильтр (если доступен), иначе наш проверенный
+    try:
+        tar.extractall(path=path, filter='data')
+    except TypeError:
+        # Для старых версий Python
+        tar.extractall(path=path)
+
 def extract_tzam(tzam_path, out_dir, password=None, quiet=False):
     blob = open(tzam_path, "rb").read()
     
@@ -59,4 +82,4 @@ def extract_tzam(tzam_path, out_dir, password=None, quiet=False):
     if not quiet: utils.print_step(3, 3, "Unpacking tar directory...")
     buf = io.BytesIO(tar_data)
     with tarfile.open(fileobj=buf, mode="r") as tar:
-        tar.extractall(path=out_dir)
+        _safe_extract(tar, path=out_dir) # Используем безопасную функцию

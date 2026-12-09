@@ -4,6 +4,8 @@ import tempfile
 import time
 import argparse
 import subprocess
+import tarfile
+import io
 import utils
 import huf
 import huf6
@@ -39,11 +41,11 @@ def run_tests(keep_dir=False):
     def assert_raises(exc_type, func, *args, **kwargs):
         try:
             func(*args, **kwargs)
-        except exc_type:
-            return True
-        except Exception:
-            return False
-        return False
+        except exc_type as e:
+            return True, str(e)
+        except Exception as e:
+            return False, f"Wrong exception: {type(e).__name__}"
+        return False, "No exception raised"
 
     try:
         # =================================================================
@@ -82,11 +84,11 @@ def run_tests(keep_dir=False):
             else: log_fail("HUF7M Binary Round-trip", "Data mismatch")
         except Exception as e: log_fail("HUF7M Binary Round-trip", str(e))
 
-        if assert_raises(ValueError, huf6.encrypt_huf6, empty_data, "pwd", quiet=True):
+        if assert_raises(ValueError, huf6.encrypt_huf6, empty_data, "pwd", quiet=True)[0]:
             log_pass("HUF6 Empty File Rejection")
         else: log_fail("HUF6 Empty File Rejection", "Did not raise ValueError")
             
-        if assert_raises(ValueError, huf7.encrypt_huf7, empty_data, "pwd", quiet=True):
+        if assert_raises(ValueError, huf7.encrypt_huf7, empty_data, "pwd", quiet=True)[0]:
             log_pass("HUF7 Empty File Rejection")
         else: log_fail("HUF7 Empty File Rejection", "Did not raise ValueError")
 
@@ -105,10 +107,11 @@ def run_tests(keep_dir=False):
                 enc = enc_func(text_data, "pwd", quiet=True)
                 tampered = bytearray(enc)
                 tampered[len(tampered) // 2] ^= 0xFF
-                if assert_raises(ValueError, dec_func, bytes(tampered), "pwd", quiet=True):
+                success, msg = assert_raises(ValueError, dec_func, bytes(tampered), "pwd", quiet=True)
+                if success:
                     log_pass(f"{name} Tamper Detection")
                 else:
-                    log_fail(f"{name} Tamper Detection", "Decrypted corrupted data!")
+                    log_fail(f"{name} Tamper Detection", msg)
             except Exception as e:
                 log_fail(f"{name} Tamper Detection", str(e))
 
@@ -134,12 +137,13 @@ def run_tests(keep_dir=False):
                 log_fail(f"Compress {algo.upper()}", str(e))
 
         # =================================================================
-        print(f"\n{utils.colorize('4. Archiver (.tzam)', utils.C_CYAN)}")
+        print(f"\n{utils.colorize('4. Archiver & Tar Slip Protection', utils.C_CYAN)}")
         
         os.makedirs("test_dir/subdir", exist_ok=True)
         with open("test_dir/file1.txt", "w") as f: f.write("File 1")
         with open("test_dir/subdir/file2.bin", "wb") as f: f.write(os.urandom(1000))
 
+        # 4.1 Обычный архив
         try:
             tzam = arch.create_tzam("test_dir", None, "huf", "xz", quiet=True)
             with open("arch_huf.tzam", "wb") as f: f.write(tzam)
@@ -150,6 +154,7 @@ def run_tests(keep_dir=False):
             else: log_fail("Archiver (huf, no password)", "Files missing")
         except Exception as e: log_fail("Archiver (huf, no password)", str(e))
 
+        # 4.2 Архив с паролем
         try:
             tzam = arch.create_tzam("test_dir", "pwd", "huf7m", "gz", quiet=True)
             with open("arch_huf7m.tzam", "wb") as f: f.write(tzam)
@@ -159,6 +164,33 @@ def run_tests(keep_dir=False):
                 log_pass("Archiver (huf7m + gz)")
             else: log_fail("Archiver (huf7m + gz)", "Files missing")
         except Exception as e: log_fail("Archiver (huf7m + gz)", str(e))
+
+        # 4.3 Tar Slip (Path Traversal) Protection
+        try:
+            evil_buf = io.BytesIO()
+            with tarfile.open(fileobj=evil_buf, mode="w") as tar:
+                info = tarfile.TarInfo(name="../../evil.txt")
+                info.size = 4
+                tar.addfile(info, io.BytesIO(b"evil"))
+            
+            evil_tar_data = evil_buf.getvalue()
+            evil_comp = compressor.compress(evil_tar_data, "xz")
+            evil_tzam = huf.compress_huf(evil_comp)
+            
+            with open("evil.tzam", "wb") as f:
+                f.write(evil_tzam)
+                
+            os.makedirs("evil_out", exist_ok=True)
+            
+            success, msg = assert_raises(ValueError, arch.extract_tzam, "evil.tzam", "evil_out", None, quiet=True)
+            if success and "Path traversal attempt detected" in msg:
+                log_pass("Archiver Tar Slip Protection (../)")
+            elif success:
+                log_fail("Archiver Tar Slip Protection (../)", f"Raised ValueError but wrong message: {msg}")
+            else:
+                log_fail("Archiver Tar Slip Protection (../)", msg)
+        except Exception as e:
+            log_fail("Archiver Tar Slip Protection (../)", str(e))
 
         # =================================================================
         print(f"\n{utils.colorize('5. CLI Integration & Password Files', utils.C_CYAN)}")
