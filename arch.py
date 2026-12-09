@@ -1,85 +1,193 @@
 import os
 import sys
 import tarfile
-import io
+import tempfile
+import shutil
 import huf
 import huf6
 import huf7
 import compressor
 import utils
 
-def create_tzam_from_tar(tar_data, password, fmt="huf", comp="xz", quiet=False):
-    if not quiet: utils.print_step(2, 3, f"Compressing with {comp.upper()}...")
-    comp_data = compressor.compress(tar_data, algo=comp)
-
-    if not quiet: utils.print_step(3, 3, f"Finalizing with {fmt.upper()}...")
-    if fmt == "huf": return huf.compress_huf(comp_data)
-    elif fmt == "huf6": return huf6.encrypt_huf6(comp_data, password, quiet)
-    elif fmt == "huf6m": return huf6.encrypt_huf6m(comp_data, password, quiet)
-    elif fmt == "huf7": return huf7.encrypt_huf7(comp_data, password, quiet)
-    elif fmt == "huf7m": return huf7.encrypt_huf7m(comp_data, password, quiet)
-    else: raise ValueError(f"Unknown format: {fmt}")
-
-def create_tzam(src_path, password, fmt="huf", comp="xz", quiet=False):
-    base_name = os.path.basename(src_path.rstrip("/"))
-    if not quiet: utils.print_step(1, 3, f"Packing {base_name} into tar...")
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as tar:
-        tar.add(src_path, arcname=base_name)
-    tar_data = buf.getvalue()
-    return create_tzam_from_tar(tar_data, password, fmt, comp, quiet)
-
-# --- ЗАЩИТА ОТ TAR SLIP ---
 def _safe_extract(tar, path="."):
-    """Безопасная распаковка tar с защитой от path traversal (Zip Slip)."""
     abs_path = os.path.abspath(path)
     for member in tar.getmembers():
-        # Запрещаем абсолютные пути и выходы за пределы папки (../)
         member_path = os.path.abspath(os.path.join(path, member.name))
         if not member_path.startswith(abs_path + os.sep) and member_path != abs_path:
             raise ValueError(f"Path traversal attempt detected: {member.name}")
-            
-        # Запрещаем опасные симлинки/хардлинки
         if member.issym() or member.islnk():
             link_path = os.path.abspath(os.path.join(path, member.linkname))
             if not link_path.startswith(abs_path + os.sep) and link_path != abs_path:
                 raise ValueError(f"Symlink traversal attempt detected: {member.name}")
+    try: tar.extractall(path=path, filter='data')
+    except TypeError: tar.extractall(path=path)
 
-    # Для Python 3.12+ используем встроенный фильтр (если доступен), иначе наш проверенный
-    try:
-        tar.extractall(path=path, filter='data')
-    except TypeError:
-        # Для старых версий Python
-        tar.extractall(path=path)
-
-def extract_tzam(tzam_path, out_dir, password=None, quiet=False):
-    blob = open(tzam_path, "rb").read()
+def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
+    base_name = os.path.basename(src_path.rstrip("/"))
     
-    if not quiet: utils.print_step(1, 3, "Analyzing archive format...")
-    
-    if blob.startswith(b"HUFP"):
-        comp_data = huf.decompress_huf(blob)
-    elif len(blob) > 16 + 4 and blob[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
-        if blob[16:20] == huf7.MAGIC:
-            comp_data = huf7.decrypt_huf7(blob, password, quiet)
-        else:
-            comp_data = huf7.decrypt_huf7m(blob, password, quiet)
+    # 1. Подсчет размера файлов для TAR
+    if not quiet:
+        total_size = 0
+        for dirpath, _, filenames in os.walk(src_path):
+            for f in filenames:
+                fp = os.path.join(dirpath, f)
+                if not os.path.islink(fp):
+                    total_size += os.path.getsize(fp)
     else:
-        try:
-            comp_data = huf6.decrypt_huf6m(blob, password, quiet)
-        except ValueError as e:
-            if "Invalid signature" in str(e):
-                comp_data = huf6.decrypt_huf6(blob, password, quiet)
-            else:
-                raise
+        total_size = 1
 
-    algo = compressor.sniff_compression(comp_data)
-    if not algo: raise ValueError("Unknown compression format inside archive")
+    tmp_tar = tempfile.NamedTemporaryFile(delete=False)
+    tmp_tar_path = tmp_tar.name
+    tmp_tar.close()
+    
+    try:
+        class ProgressFileWrapper:
+            def __init__(self, fileobj, total):
+                self.fileobj = fileobj
+                self.total = total
+                self.current = 0
+            def write(self, data):
+                self.fileobj.write(data)
+                self.current += len(data)
+                utils.progress("Packing", self.current, self.total, quiet)
+                return len(data)
+            def flush(self): self.fileobj.flush()
+            def __getattr__(self, attr): return getattr(self.fileobj, attr)
+
+        # 2. Упаковка в TAR
+        with open(tmp_tar_path, "wb") as f_tar:
+            with tarfile.open(fileobj=ProgressFileWrapper(f_tar, total_size), mode="w") as tar:
+                tar.add(src_path, arcname=base_name)
+                
+        # Точный размер TAR (с учетом заголовков)
+        tar_size = os.path.getsize(tmp_tar_path)
         
-    if not quiet: utils.print_step(2, 3, f"Decompressing ({algo.upper()})...")
-    tar_data = compressor.decompress(comp_data, algo=algo)
+        tmp_comp = tempfile.NamedTemporaryFile(delete=False)
+        tmp_comp_path = tmp_comp.name
+        tmp_comp.close()
+        
+        try:
+            # 3. Сжатие
+            with open(tmp_tar_path, "rb") as f_in, open(tmp_comp_path, "wb") as f_comp:
+                class CompressProgressWrapper:
+                    def __init__(self, fobj, total):
+                        self.fobj = fobj
+                        self.total = total
+                        self.current = 0
+                    def read(self, size=-1):
+                        data = f_in.read(size)
+                        if data:
+                            self.current += len(data)
+                            utils.progress("Compressing", self.current, self.total, quiet)
+                        return data
+                        
+                compressor.compress_stream(CompressProgressWrapper(f_in, tar_size), f_comp, comp, quiet)
+                    
+            # 4. Шифрование/Хаффман
+            with open(tmp_comp_path, "rb") as f_comp:
+                class EncryptProgressWrapper:
+                    def __init__(self, fobj, total):
+                        self.fobj = fobj
+                        self.total = total
+                        self.current = 0
+                    def read(self, size=-1):
+                        data = self.fobj.read(size)
+                        if data:
+                            self.current += len(data)
+                            utils.progress("Encrypting", self.current, self.total, quiet)
+                        return data
 
-    if not quiet: utils.print_step(3, 3, "Unpacking tar directory...")
-    buf = io.BytesIO(tar_data)
-    with tarfile.open(fileobj=buf, mode="r") as tar:
-        _safe_extract(tar, path=out_dir) # Используем безопасную функцию
+                comp_size = os.path.getsize(tmp_comp_path)
+                f_wrapped = EncryptProgressWrapper(f_comp, comp_size)
+                
+                if fmt == "huf": huf.compress_stream(f_wrapped, out_fileobj, quiet)
+                elif fmt == "huf6": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC, quiet)
+                elif fmt == "huf6m": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC_M, quiet)
+                elif fmt == "huf7": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC, quiet)
+                elif fmt == "huf7m": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC_M, quiet)
+                else: raise ValueError(f"Unknown format: {fmt}")
+        finally:
+            if os.path.exists(tmp_comp_path): os.unlink(tmp_comp_path)
+    finally:
+        if os.path.exists(tmp_tar_path): os.unlink(tmp_tar_path)
+
+def extract_tzam(in_fileobj, out_dir, password, quiet=False):
+    start_bytes = in_fileobj.read(24)
+    in_fileobj.seek(0)
+    
+    try:
+        in_fileobj.seek(0, 2)
+        total_size = in_fileobj.tell()
+        in_fileobj.seek(0)
+    except Exception:
+        total_size = 0
+        
+    class DecryptProgressWrapper:
+        def __init__(self, fobj, total):
+            self.fobj = fobj
+            self.total = total
+            self.current = 0
+        def read(self, size=-1):
+            data = self.fobj.read(size)
+            if data:
+                self.current += len(data)
+                utils.progress("Decrypting", self.current, self.total, quiet)
+            return data
+        def seek(self, *args):
+            return self.fobj.seek(*args)
+            
+    f_wrapped = DecryptProgressWrapper(in_fileobj, total_size)
+    
+    tmp_comp = tempfile.NamedTemporaryFile(delete=False)
+    tmp_comp_path = tmp_comp.name
+    tmp_comp.close()
+    
+    try:
+        if start_bytes.startswith(b"HUFS"):
+            with open(tmp_comp_path, "wb") as f_out:
+                huf.decompress_stream(f_wrapped, f_out, quiet)
+            with open(tmp_comp_path, "rb") as f_in:
+                sniff = f_in.read(6)
+            algo = compressor.sniff_compression(sniff)
+        elif start_bytes[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
+            magic = start_bytes[16:20]
+            with open(tmp_comp_path, "wb") as f_out:
+                huf7.decrypt_huf7_stream(f_wrapped, f_out, password, magic, quiet)
+            with open(tmp_comp_path, "rb") as f_in:
+                sniff = f_in.read(6)
+            algo = compressor.sniff_compression(sniff)
+        else:
+            magic = start_bytes[16:20]
+            with open(tmp_comp_path, "wb") as f_out:
+                huf6.decrypt_huf6_stream(f_wrapped, f_out, password, magic, quiet)
+            with open(tmp_comp_path, "rb") as f_in:
+                sniff = f_in.read(6)
+            algo = compressor.sniff_compression(sniff)
+            
+        if algo:
+            tmp_tar = tempfile.NamedTemporaryFile(delete=False)
+            tmp_tar_path = tmp_tar.name
+            tmp_tar.close()
+            with open(tmp_comp_path, "rb") as f_comp, open(tmp_tar_path, "wb") as f_tar:
+                comp_size = os.path.getsize(tmp_comp_path)
+                class DecompressProgressWrapper:
+                    def __init__(self, fobj, total):
+                        self.fobj = fobj
+                        self.total = total
+                        self.current = 0
+                    def read(self, size=-1):
+                        data = self.fobj.read(size)
+                        if data:
+                            self.current += len(data)
+                            utils.progress("Decompressing", self.current, self.total, quiet)
+                        return data
+                compressor.decompress_stream(DecompressProgressWrapper(f_comp, comp_size), f_tar, algo, quiet)
+        else:
+            tmp_tar_path = tmp_comp_path
+            
+        with tarfile.open(tmp_tar_path, "r") as tar:
+            _safe_extract(tar, out_dir)
+            
+    finally:
+        if os.path.exists(tmp_comp_path): os.unlink(tmp_comp_path)
+        if 'tmp_tar_path' in locals() and tmp_tar_path != tmp_comp_path and os.path.exists(tmp_tar_path): os.unlink(tmp_tar_path)

@@ -5,6 +5,7 @@ from utils import progress, SALT_LEN, TAG_LEN
 
 MAGIC = b"HUF7"
 MAGIC_M = b"H7M_"
+CHUNK_SIZE = 1024 * 1024
 
 def derive_key_sha(password, salt):
     return hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 600_000, dklen=32)
@@ -15,60 +16,67 @@ def mac_equal(a, b):
     for x, y in zip(a, b): d |= x ^ y
     return d == 0
 
-def _encrypt_huf7_core(raw, password, magic_bytes, quiet=False):
-    if not raw: raise ValueError("Empty input")
+def encrypt_huf7_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
+    first_chunk = in_fileobj.read(CHUNK_SIZE)
+    if not first_chunk:
+        raise ValueError("Empty input")
+
     salt = os.urandom(SALT_LEN)
     key = derive_key_sha(password, salt)
     
-    chunk_size = 1024 * 1024
-    total = max(1, len(raw) // chunk_size)
-    cipher = bytearray()
+    out_fileobj.write(salt)
+    out_fileobj.write(magic_bytes)
     
-    for n, i in enumerate(range(0, len(raw), chunk_size)):
-        chunk = raw[i:i+chunk_size]
-        # ИСПРАВЛЕНИЕ: Генерируем поток ключей (keystream) нужной длины через shake_256
+    mac = hashlib.blake2b(key=key, digest_size=32)
+    mac.update(magic_bytes)
+    
+    n = 0
+    chunk = first_chunk
+    while chunk:
         stream = hashlib.shake_256(key + n.to_bytes(8, "big")).digest(len(chunk))
-        cipher.extend(bytes(a ^ b for a, b in zip(chunk, stream)))
-        progress("Encrypting HUF7", n, total, quiet)
-    
-    progress("Encrypting HUF7", total, total, quiet)
-    
-    header = magic_bytes + struct.pack(">Q", len(raw))
-    mac = hashlib.sha256(key + header + cipher).digest()
-    
-    return salt + header + cipher + mac
-
-def _decrypt_huf7_core(blob, password, magic_bytes, quiet=False):
-    if len(blob) < SALT_LEN + 12 + TAG_LEN: raise ValueError("File too small")
-    
-    salt = blob[:SALT_LEN]
-    header = blob[SALT_LEN:SALT_LEN+12]
-    cipher = blob[SALT_LEN+12:-TAG_LEN]
-    mac_tag = blob[-TAG_LEN:]
-    
-    if header[:4] != magic_bytes: raise ValueError("Invalid signature")
+        cipher = bytes(a ^ b for a, b in zip(chunk, stream))
         
-    raw_len = struct.unpack(">Q", header[4:12])[0]
+        out_fileobj.write(cipher)
+        mac.update(cipher)
+        n += 1
+        progress("Encrypting", n, 100, quiet)
+        
+        chunk = in_fileobj.read(CHUNK_SIZE)
+    
+    out_fileobj.write(mac.digest())
+    progress("Encrypting", 100, 100, quiet)
+
+def decrypt_huf7_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
+    salt = in_fileobj.read(SALT_LEN)
+    magic = in_fileobj.read(4)
+    if magic != magic_bytes: raise ValueError("Invalid signature")
+    
     key = derive_key_sha(password, salt)
     
-    expected_mac = hashlib.sha256(key + header + cipher).digest()
-    if not mac_equal(expected_mac, mac_tag): raise ValueError("Authentication failed")
-
-    chunk_size = 1024 * 1024
-    total = max(1, len(cipher) // chunk_size)
-    raw = bytearray()
+    in_fileobj.seek(0, 2)
+    total_file_size = in_fileobj.tell()
+    cipher_size = total_file_size - SALT_LEN - 4 - TAG_LEN
+    in_fileobj.seek(SALT_LEN + 4)
     
-    for n, i in enumerate(range(0, len(cipher), chunk_size)):
-        chunk = cipher[i:i+chunk_size]
-        # ИСПРАВЛЕНИЕ
-        stream = hashlib.shake_256(key + n.to_bytes(8, "big")).digest(len(chunk))
-        raw.extend(bytes(a ^ b for a, b in zip(chunk, stream)))
-        progress("Decrypting HUF7", n, total, quiet)
+    mac = hashlib.blake2b(key=key, digest_size=32)
+    mac.update(magic_bytes)
+    
+    n = 0
+    remaining = cipher_size
+    while remaining > 0:
+        read_size = min(CHUNK_SIZE, remaining)
+        chunk = in_fileobj.read(read_size)
+        if not chunk: break
         
-    progress("Decrypting HUF7", total, total, quiet)
-    return bytes(raw[:raw_len])
-
-def encrypt_huf7(raw, password, quiet=False): return _encrypt_huf7_core(raw, password, MAGIC, quiet)
-def encrypt_huf7m(raw, password, quiet=False): return _encrypt_huf7_core(raw, password, MAGIC_M, quiet)
-def decrypt_huf7(blob, password, quiet=False): return _decrypt_huf7_core(blob, password, MAGIC, quiet)
-def decrypt_huf7m(blob, password, quiet=False): return _decrypt_huf7_core(blob, password, MAGIC_M, quiet)
+        mac.update(chunk)
+        stream = hashlib.shake_256(key + n.to_bytes(8, "big")).digest(len(chunk))
+        out_fileobj.write(bytes(a ^ b for a, b in zip(chunk, stream)))
+        
+        remaining -= len(chunk)
+        n += 1
+        progress("Decrypting", n, max(1, cipher_size // CHUNK_SIZE), quiet)
+        
+    expected_mac = in_fileobj.read(TAG_LEN)
+    if not mac_equal(mac.digest(), expected_mac):
+        raise ValueError("Authentication failed")
+    progress("Decrypting", 100, 100, quiet)

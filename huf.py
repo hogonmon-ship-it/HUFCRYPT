@@ -1,6 +1,8 @@
 import struct
+import utils
 
-MAGIC = b"HUFP"
+MAGIC = b"HUFS"
+CHUNK_SIZE = 4 * 1024 * 1024
 
 def build_tree(data):
     freq = {}
@@ -44,39 +46,60 @@ def bytes_from_bits(bits):
         out.append(int(chunk + "0" * (8 - len(chunk)), 2))
     return bytes(out)
 
-def compress_huf(raw):
-    if not raw: raise ValueError("Empty input")
-    tree = build_tree(raw)
-    codes = make_codes(tree)
-    huff_bits = "".join(codes[b] for b in raw)
-    
-    tree_bits = tree_to_bits(tree)
-    tree_padded = tree_bits + "0" * ((8 - len(tree_bits) % 8) % 8)
-    tree_bytes = bytes_from_bits(tree_padded)
-    
-    huff_padded = huff_bits + "0" * ((8 - len(huff_bits) % 8) % 8)
-    huff_bytes = bytes_from_bits(huff_padded)
-    
-    header = MAGIC + struct.pack(">Q", len(raw)) + struct.pack(">I", len(tree_bits)) + struct.pack(">I", len(huff_bits))
-    return header + tree_bytes + huff_bytes
+def compress_stream(in_fileobj, out_fileobj, quiet=False):
+    out_fileobj.write(MAGIC)
+    while True:
+        chunk = in_fileobj.read(CHUNK_SIZE)
+        if not chunk: break
+        
+        tree = build_tree(chunk)
+        codes = make_codes(tree)
+        huff_bits = "".join(codes[b] for b in chunk)
+        
+        tree_bits = tree_to_bits(tree)
+        tree_padded = tree_bits + "0" * ((8 - len(tree_bits) % 8) % 8)
+        tree_bytes = bytes_from_bits(tree_padded)
+        
+        huff_padded = huff_bits + "0" * ((8 - len(huff_bits) % 8) % 8)
+        huff_bytes = bytes_from_bits(huff_padded)
+        
+        out_fileobj.write(struct.pack(">I", len(chunk)))
+        out_fileobj.write(struct.pack(">I", len(tree_bits)))
+        out_fileobj.write(struct.pack(">I", len(huff_bits)))
+        out_fileobj.write(tree_bytes)
+        out_fileobj.write(huff_bytes)
+        
+    out_fileobj.write(struct.pack(">I", 0))
+    if not quiet: utils.progress("Compressed", 100, 100, quiet)
 
-def decompress_huf(blob):
-    if blob[:4] != MAGIC: raise ValueError("Invalid HUFP signature")
-    raw_len = struct.unpack(">Q", blob[4:12])[0]
-    tree_len = struct.unpack(">I", blob[12:16])[0]
-    huff_len = struct.unpack(">I", blob[16:20])[0]
+def decompress_stream(in_fileobj, out_fileobj, quiet=False):
+    magic = in_fileobj.read(4)
+    if magic != MAGIC: raise ValueError("Invalid HUFS signature")
     
-    tree_bytes_len = (tree_len + 7) // 8
-    tree_bits = bits_from_bytes(blob[20:20+tree_bytes_len])[:tree_len]
-    huff_bits = bits_from_bytes(blob[20+tree_bytes_len:])[:huff_len]
-    
-    tree, _ = bits_to_tree(tree_bits)
-    out = bytearray()
-    node = tree
-    for bit in huff_bits:
-        node = node[0] if bit == "0" else node[1]
-        if isinstance(node, int):
-            out.append(node)
-            node = tree
-            if len(out) == raw_len: break
-    return bytes(out)
+    while True:
+        header = in_fileobj.read(4)
+        if not header or len(header) < 4: break
+        chunk_size = struct.unpack(">I", header)[0]
+        if chunk_size == 0: break
+        
+        tree_len = struct.unpack(">I", in_fileobj.read(4))[0]
+        huff_len = struct.unpack(">I", in_fileobj.read(4))[0]
+        
+        tree_bytes_len = (tree_len + 7) // 8
+        tree_blob = in_fileobj.read(tree_bytes_len)
+        huff_blob = in_fileobj.read((huff_len + 7) // 8)
+        
+        tree_bits = bits_from_bytes(tree_blob)[:tree_len]
+        huff_bits = bits_from_bytes(huff_blob)[:huff_len]
+        
+        tree, _ = bits_to_tree(tree_bits)
+        out = bytearray()
+        node = tree
+        for bit in huff_bits:
+            node = node[0] if bit == "0" else node[1]
+            if isinstance(node, int):
+                out.append(node)
+                node = tree
+                if len(out) == chunk_size: break
+        out_fileobj.write(out)
+    if not quiet: utils.progress("Decompressed", 100, 100, quiet)

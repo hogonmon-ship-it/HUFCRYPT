@@ -4,6 +4,13 @@ import stat
 import string
 import tempfile
 import textwrap
+import secrets
+import shutil
+import time
+import threading
+import contextlib
+
+sys.dont_write_bytecode = True  # Отключаем __pycache__
 
 SALT_LEN = 16
 TAG_LEN = 32
@@ -15,11 +22,171 @@ C_GREEN = "\033[32m"
 C_YELLOW = "\033[33m"
 C_RED = "\033[31m"
 C_CYAN = "\033[36m"
+C_GRAY = "\033[37m" # Классический серый
+C_WHITE = "\033[97m" # Яркий белый
 C_DIM = "\033[2m"
 C_BOLD = "\033[1m"
 
 CURSES_WINDOW = None
-MONITOR_RECT = None  # (y, x, h, w)
+MONITOR_RECT = None
+
+_monitor_running = False
+_monitor_thread = None
+_monitor_lock = threading.Lock()
+_last_cpu_total = 0
+_last_cpu_idle = 0
+
+def _get_cpu_usage():
+    global _last_cpu_total, _last_cpu_idle
+    try:
+        with open('/proc/stat', 'r') as f:
+            line = f.readline()
+        parts = line.split()
+        if parts[0] == 'cpu':
+            user, nice, system, idle, iowait, irq, softirq = map(int, parts[1:8])
+            total = user + nice + system + idle + iowait + irq + softirq
+            idle_total = idle + iowait
+            
+            if _last_cpu_total == 0:
+                _last_cpu_total = total
+                _last_cpu_idle = idle_total
+                return 0.0
+                
+            total_delta = total - _last_cpu_total
+            idle_delta = idle_total - _last_cpu_idle
+            _last_cpu_total = total
+            _last_cpu_idle = idle_total
+            
+            if total_delta == 0:
+                return 0.0
+            return 100.0 * (1.0 - idle_delta / total_delta)
+    except Exception:
+        pass
+    return 0.0
+
+def _get_ram_usage():
+    try:
+        with open('/proc/meminfo', 'r') as f:
+            lines = f.readlines()
+        mem = {}
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 2:
+                mem[parts[0][:-1]] = int(parts[1])
+        total = mem.get('MemTotal', 1)
+        free = mem.get('MemFree', 0)
+        buffers = mem.get('Buffers', 0)
+        cached = mem.get('Cached', 0)
+        available = mem.get('MemAvailable', free + buffers + cached)
+        used = total - available
+        return (used / total) * 100.0, used / (1024*1024), total / (1024*1024)
+    except Exception:
+        pass
+    return 0.0, 0.0, 0.0
+
+def _get_process_ram_mb():
+    try:
+        with open('/proc/self/status', 'r') as f:
+            for line in f:
+                if line.startswith('VmRSS:'):
+                    return int(line.split()[1]) / 1024.0
+    except Exception:
+        pass
+    return 0.0
+
+def _format_htop_bar(label, proc_val, sys_val, total_val, unit="%", width=30):
+    """Строит бар как в htop: Зеленый(процесс), Желтый(система), Красный(другие), Серый(свободно)."""
+    if total_val <= 0:
+        total_val = 1
+
+    sys_pct = min(100.0, (sys_val / total_val) * 100)
+    proc_pct = min(sys_pct, (proc_val / total_val) * 100)
+    
+    yellow_pct = sys_pct * 0.15
+    red_pct = max(0.0, sys_pct - proc_pct - yellow_pct)
+    free_pct = 100.0 - sys_pct
+
+    g_len = int(width * proc_pct / 100)
+    y_len = int(width * yellow_pct / 100)
+    r_len = int(width * red_pct / 100)
+    gr_len = width - (g_len + y_len + r_len)
+
+    # Для монитора оставляем палочки
+    bar = (
+        f"{C_GREEN}{'|' * g_len}"
+        f"{C_YELLOW}{'|' * y_len}"
+        f"{C_RED}{'|' * r_len}"
+        f"{C_GRAY}{'|' * gr_len}{C_RESET}"
+    )
+
+    if unit == "%":
+        val_str = f"{sys_val:5.1f} / {total_val:3.0f}%"
+    else:
+        val_str = f"{sys_val:4.1f} / {total_val:4.1f} GB"
+
+    return f"{label} [{bar}] {val_str}"
+
+def _monitor_loop():
+    last_time = time.time()
+    last_p_time = time.process_time()
+    
+    while _monitor_running:
+        time.sleep(0.5)
+        curr_time = time.time()
+        curr_p_time = time.process_time()
+        
+        with _monitor_lock:
+            sys_cpu = _get_cpu_usage()
+            dt = curr_time - last_time
+            proc_cpu = ((curr_p_time - last_p_time) / dt) * 100 if dt > 0 else 0.0
+            if proc_cpu > sys_cpu: proc_cpu = sys_cpu
+            
+            _, sys_ram_gb, sys_total_gb = _get_ram_usage()
+            proc_ram_gb = _get_process_ram_mb() / 1024.0
+            
+            cols, _ = shutil.get_terminal_size((80, 20))
+            width = min(35, max(15, cols - 40)) 
+            
+            cpu_str = _format_htop_bar("CPU", proc_cpu, sys_cpu, 100, "%", width)[:cols-1]
+            ram_str = _format_htop_bar("RAM", proc_ram_gb, sys_ram_gb, sys_total_gb, "GB", width)[:cols-1]
+            
+            # \033[2A поднимает на 2 строки вверх, \r сбрасывает каретку в начало
+            sys.stderr.write("\033[2A\r")
+            sys.stderr.write(f"{cpu_str}\033[K\r\033[1B")
+            sys.stderr.write(f"{ram_str}\033[K\r\033[1B")
+            sys.stderr.flush()
+            
+        last_time = curr_time
+        last_p_time = curr_p_time
+
+@contextlib.contextmanager
+def monitor():
+    global _monitor_running, _monitor_thread
+    if _monitor_running or not sys.stderr.isatty():
+        yield
+        return
+        
+    _get_cpu_usage()
+    # Печатаем 3 пустые строки (для CPU, RAM и прогресс-бара)
+    sys.stderr.write("\n\n\n")
+    sys.stderr.flush()
+    
+    _monitor_running = True
+    _monitor_thread = threading.Thread(target=_monitor_loop, daemon=True)
+    _monitor_thread.start()
+    
+    try:
+        yield
+    finally:
+        _monitor_running = False
+        if _monitor_thread:
+            _monitor_thread.join(timeout=1.0)
+        
+        # Стираем все 3 строки монитора при завершении
+        # \033[3A поднимает на 3 строки вверх
+        # \033[J очищает экран от курсора до конца
+        sys.stderr.write("\033[3A\033[J")
+        sys.stderr.flush()
 
 def supports_color():
     return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
@@ -49,13 +216,28 @@ def _curses_print(msg, y):
 def progress(label, current, total, quiet=False):
     if quiet:
         return
-    pct = 100 if total == 0 else int(current * 100 / total)
+        
+    pct = 100 if total == 0 else min(100, int(current * 100 / total))
     
+    if _monitor_running:
+        cols, _ = shutil.get_terminal_size((80, 20))
+        bar_len = min(35, max(10, cols - 25))
+        filled = int(bar_len * pct / 100)
+        
+        # Возвращаем белый цвет и квадраты (полный блок и средняя тень)
+        bar_p = f"{C_WHITE}{'█' * filled}{C_GRAY}{'░' * (bar_len - filled)}{C_RESET}"
+        prog_str = f" {label} [{bar_p}] {pct:3d}%"[:cols-1]
+        
+        with _monitor_lock:
+            sys.stderr.write(f"\r{prog_str}\033[K")
+            sys.stderr.flush()
+        return
+        
     if CURSES_WINDOW and MONITOR_RECT:
         y, x, h, w = MONITOR_RECT
-        bar_len = max(10, w - len(label) - 12)
+        bar_len = max(10, w - len(label) - 15)
         filled = int(bar_len * pct / 100)
-        bar = "#" * filled + "-" * (bar_len - filled)
+        bar = "█" * filled + "░" * (bar_len - filled)
         msg = f" {label} [{bar}] {pct:3d}% "
         try:
             CURSES_WINDOW.addstr(y + (h // 2), x + 1, msg[:w-2])
@@ -66,14 +248,17 @@ def progress(label, current, total, quiet=False):
         
     bar_len = 30
     filled = int(bar_len * pct / 100)
-    bar = "#" * filled + "-" * (bar_len - filled)
+    # Белый цвет и квадраты
+    bar = f"{C_WHITE}{'█' * filled}{C_GRAY}{'░' * (bar_len - filled)}{C_RESET}"
     msg = f"{label} [{bar}] {pct:3d}%"
     
     if not sys.stderr.isatty():
         return
-    sys.stderr.write(f"\r{msg}")
+        
+    sys.stderr.write(f"\r{msg}\033[K")
     sys.stderr.flush()
-    if current >= total:
+    
+    if pct >= 100:
         sys.stderr.write("\n")
 
 def print_step(step, total, msg):
@@ -127,8 +312,7 @@ def atomic_write(path, data, mode=0o600):
         raise
 
 def generate_password(length=PASSWORD_LEN):
-    raw = os.urandom(length * 2)
-    return "".join(PASSWORD_ALPHABET[b % len(PASSWORD_ALPHABET)] for b in raw[:length])
+    return "".join(secrets.choice(PASSWORD_ALPHABET) for _ in range(length))
 
 def warn_permissions(path):
     mode = stat.S_IMODE(os.stat(path).st_mode)
