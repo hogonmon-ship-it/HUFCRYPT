@@ -31,10 +31,42 @@ def tree_to_bits(node):
     return "0" + tree_to_bits(node[0]) + tree_to_bits(node[1])
 
 def bits_to_tree(bits, pos=0):
-    if bits[pos] == "1": return int(bits[pos + 1:pos + 9], 2), pos + 9
-    left, pos = bits_to_tree(bits, pos + 1)
-    right, pos = bits_to_tree(bits, pos)
-    return (left, right), pos
+    # Iterative parser to avoid recursion-depth DoS on malformed inputs.
+    if pos >= len(bits):
+        raise ValueError("Truncated Huffman tree")
+
+    frames = []
+    i = pos
+    while True:
+        if i >= len(bits):
+            raise ValueError("Truncated Huffman tree")
+        b = bits[i]
+        if b == "1":
+            end = i + 9
+            if end > len(bits):
+                raise ValueError("Truncated Huffman tree")
+            node = int(bits[i + 1:end], 2)
+            i = end
+            # Attach leaf to parent frames
+            while frames:
+                frames[-1][1].append(node)
+                if len(frames[-1][1]) == 1:
+                    # need right child; break to parse right
+                    break
+                # frame complete
+                left, right = frames[-1][1]
+                node = (left, right)
+                frames.pop()
+            else:
+                # no frames => top-level node
+                return node, i
+        elif b == "0":
+            frames.append(["internal", []])
+            i += 1
+            if len(frames) > 4096:
+                raise ValueError("Invalid Huffman tree depth")
+        else:
+            raise ValueError("Invalid Huffman tree")
 
 def bits_from_bytes(data): return "".join(f"{b:08b}" for b in data)
 
@@ -76,30 +108,76 @@ def decompress_stream(in_fileobj, out_fileobj, quiet=False):
     magic = in_fileobj.read(4)
     if magic != MAGIC: raise ValueError("Invalid HUFS signature")
     
+    terminated = False
     while True:
         header = in_fileobj.read(4)
-        if not header or len(header) < 4: break
+        if not header:
+            break
+        if len(header) < 4:
+            raise ValueError("Truncated HUFS chunk header")
         chunk_size = struct.unpack(">I", header)[0]
-        if chunk_size == 0: break
-        
-        tree_len = struct.unpack(">I", in_fileobj.read(4))[0]
-        huff_len = struct.unpack(">I", in_fileobj.read(4))[0]
-        
+        if chunk_size == 0:
+            terminated = True
+            break
+        if chunk_size > CHUNK_SIZE:
+            raise ValueError("Invalid HUFS chunk size")
+
+        tree_len_bytes = in_fileobj.read(4)
+        huff_len_bytes = in_fileobj.read(4)
+        if len(tree_len_bytes) < 4 or len(huff_len_bytes) < 4:
+            raise ValueError("Truncated HUFS header")
+        tree_len = struct.unpack(">I", tree_len_bytes)[0]
+        huff_len = struct.unpack(">I", huff_len_bytes)[0]
+
+        # Sanity limits to avoid memory exhaustion on malformed inputs
+        max_tree_bytes = 1024 * 1024  # Huffman tree for byte alphabet is tiny in practice
+        max_huff_bytes = CHUNK_SIZE * 2
         tree_bytes_len = (tree_len + 7) // 8
+        huff_bytes_len = (huff_len + 7) // 8
+        if tree_bytes_len > max_tree_bytes:
+            raise ValueError("Invalid HUFS tree size")
+        if huff_bytes_len > max_huff_bytes:
+            raise ValueError("Invalid HUFS payload size")
+        if huff_len > chunk_size * 256:
+            # Defensive bound: each output symbol needs at least 1 bit in extreme cases,
+            # but malformed trees can force long walks; cap to avoid CPU abuse.
+            raise ValueError("Invalid HUFS bitstream length")
+
         tree_blob = in_fileobj.read(tree_bytes_len)
-        huff_blob = in_fileobj.read((huff_len + 7) // 8)
+        huff_blob = in_fileobj.read(huff_bytes_len)
+        if len(tree_blob) != tree_bytes_len or len(huff_blob) != huff_bytes_len:
+            raise ValueError("Truncated HUFS data")
         
         tree_bits = bits_from_bytes(tree_blob)[:tree_len]
         huff_bits = bits_from_bytes(huff_blob)[:huff_len]
         
-        tree, _ = bits_to_tree(tree_bits)
+        try:
+            tree, _ = bits_to_tree(tree_bits)
+        except Exception as e:
+            raise ValueError("Invalid HUFS tree") from e
+
         out = bytearray()
         node = tree
-        for bit in huff_bits:
-            node = node[0] if bit == "0" else node[1]
-            if isinstance(node, int):
-                out.append(node)
-                node = tree
-                if len(out) == chunk_size: break
+        try:
+            for bit in huff_bits:
+                if not isinstance(node, tuple):
+                    raise ValueError("Invalid HUFS tree traversal")
+                node = node[0] if bit == "0" else node[1]
+                if isinstance(node, int):
+                    out.append(node)
+                    node = tree
+                    if len(out) == chunk_size:
+                        break
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError("Invalid HUFS payload") from e
+        if len(out) != chunk_size:
+            raise ValueError("Invalid HUFS payload")
         out_fileobj.write(out)
+    if not terminated:
+        raise ValueError("Truncated HUFS stream (missing terminator)")
+    extra = in_fileobj.read(1)
+    if extra:
+        raise ValueError("Invalid HUFS stream (trailing data)")
     if not quiet: utils.progress("Decompressed", 100, 100, quiet)

@@ -19,8 +19,8 @@ import arch
 import compressor
 import tester
 
-VERSION = "v0.2.3"
-BUILD = "107"
+VERSION = "v0.2.4"
+BUILD = "146"
 DISPLAY_VERSION = f"{VERSION} (BUILD {BUILD})"
 
 ENCRYPTED_FORMATS = ["huf6", "huf6m", "huf7", "huf7m", "huf8", "huf8pro"]
@@ -31,20 +31,36 @@ def extract_password_from_file(filepath):
         raise ValueError(f"Password file not found: {filepath}")
     if os.path.getsize(filepath) > 1024 * 1024:
         raise ValueError(f"Password file is too large (max 1MB): {filepath}")
-        
+
     if filepath.endswith(".huf"):
         with open(filepath, "rb") as f:
             blob = f.read()
         try:
             import io
-            out_io = io.BytesIO()
+
+            class _LimitedWriter(io.BytesIO):
+                def write(self, b):
+                    if self.tell() + len(b) > 4096:
+                        raise ValueError("Decompressed password file is too large")
+                    return super().write(b)
+
+            out_io = _LimitedWriter()
             huf.decompress_stream(io.BytesIO(blob), out_io, quiet=True)
-            pwd = out_io.getvalue().decode("utf-8").strip()
+            raw = out_io.getvalue().decode("utf-8")
         except Exception as e:
             raise ValueError(f"Failed to read .huf password file: {e}")
     else:
-        with open(filepath, "r", encoding="utf-8") as f:
-            pwd = f.read().strip()
+        # Preserve exact bytes/newlines so control chars (e.g. CRLF) are detected.
+        with open(filepath, "r", encoding="utf-8", newline="") as f:
+            raw = f.read()
+
+    # Reject dangerous/control characters. Allow a single trailing LF for convenience.
+    if "\x00" in raw or "\r" in raw or any(ord(c) < 32 and c != "\n" for c in raw):
+        raise ValueError(f"Password file contains invalid control characters: {filepath}")
+    if raw.count("\n") > 1 or ("\n" in raw and not raw.endswith("\n")):
+        raise ValueError(f"Password file contains invalid control characters: {filepath}")
+    pwd = raw[:-1] if raw.endswith("\n") else raw
+    pwd = pwd.strip()
     if not pwd:
         raise ValueError(f"Password file is empty: {filepath}")
     return pwd
@@ -95,13 +111,24 @@ def cmd_huf(args):
     out = args.output or (args.input + ".huf")
     ext_map = {"huf": ".huf", "xz": ".xz", "gz": ".gz", "zst": ".zst", "7z": ".7z"}
     if not args.output: out = args.input + ext_map[args.comp]
-    
+
+    out_dir = os.path.dirname(os.path.abspath(out)) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_huf_")
+    os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     try:
         with utils.monitor():
-            with open(args.input, "rb") as f_in, open(out, "wb") as f_out:
+            with open(args.input, "rb") as f_in, open(tmp_path, "wb") as f_out:
                 compressor.compress_stream(f_in, f_out, args.comp, args.quiet)
+        os.replace(tmp_path, out)
         if not args.quiet: utils.print_success(f"Compressed ({args.comp.upper()}) -> {out}")
     except Exception as e:
+        if os.path.exists(tmp_path): os.unlink(tmp_path)
         utils.print_error(str(e))
         return 2
     return 0
@@ -111,21 +138,35 @@ def cmd_unhuf(args):
     out = args.output
     if not out:
         for ext in [".huf", ".xz", ".gz", ".zst", ".7z"]:
-            if args.input.endswith(ext): out = args.input[:-len(ext)]; break
-        else: out = args.input + ".out"
-    
+            if args.input.endswith(ext):
+                out = args.input[:-len(ext)]
+                break
+        else:
+            out = args.input + ".out"
+
+    out_dir = os.path.dirname(os.path.abspath(out)) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+
     with open(args.input, "rb") as f_in:
         sniff = f_in.read(6)
-        f_in.seek(0)
-        algo = compressor.sniff_compression(sniff)
-    if not algo: raise SystemExit("[-] Unknown compression format")
-    
+    algo = compressor.sniff_compression(sniff)
+    if not algo:
+        raise SystemExit("[-] Unknown compression format")
+
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_unhuf_")
+    os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     try:
         with utils.monitor():
-            with open(args.input, "rb") as f_in, open(out, "wb") as f_out:
+            with open(args.input, "rb") as f_in, open(tmp_path, "wb") as f_out:
                 compressor.decompress_stream(f_in, f_out, algo, args.quiet)
+        os.replace(tmp_path, out)
         if not args.quiet: utils.print_success(f"Decompressed ({algo.upper()}) -> {out}")
     except Exception as e:
+        if os.path.exists(tmp_path): os.unlink(tmp_path)
         utils.print_error(str(e))
         return 2
     return 0
@@ -145,11 +186,21 @@ def cmd_encrypt(args):
             os.makedirs(args.path, exist_ok=True)
             out = os.path.join(args.path, os.path.basename(out))
 
+    out_dir = os.path.dirname(os.path.abspath(out)) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+
     password, is_gen = get_enc_password(args)
     
     fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)) or ".", prefix=".hufcrypt_enc_")
     os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     
+    pwd_path = out + ".password.txt"
+    pwd_written = False
+    replaced = False
     try:
         with utils.monitor():
             with open(args.input, "rb") as f_in, open(tmp_path, "wb") as f_out:
@@ -160,18 +211,33 @@ def cmd_encrypt(args):
                 elif args.format == "huf8": huf8.encrypt_huf8_stream(f_in, f_out, password, huf8.MAGIC, args.quiet)
                 elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_in, f_out, password, huf8.MAGIC_PRO, args.quiet)
                 else: raise ValueError("Unknown format")
-            
+
+        # Save generated password before replacing the target (critical for --replace).
+        if is_gen:
+            utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
+            pwd_written = True
+
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, out)
-        
+        replaced = True
+
     except Exception as e:
-        if os.path.exists(tmp_path): os.unlink(tmp_path)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        # Cleanup generated password file if encryption did not complete.
+        # (If we wrote it, the old password file content is already gone; leaving a
+        # stale password file for a non-produced output is worse.)
+        if is_gen and pwd_written and not replaced:
+            try:
+                if os.path.exists(pwd_path):
+                    os.unlink(pwd_path)
+            except OSError:
+                pass
         utils.print_error(str(e))
         return 2
-        
-    if is_gen:
-        pwd_path = out + ".password.txt"
-        utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
 
     if not args.quiet:
         utils.print_success(f"Encryption Finished ({args.format.upper()})")
@@ -190,6 +256,9 @@ def cmd_decrypt(args):
         if getattr(args, 'path', None):
             os.makedirs(args.path, exist_ok=True)
             out = os.path.join(args.path, os.path.basename(out))
+
+    out_dir = os.path.dirname(os.path.abspath(out)) or '.'
+    os.makedirs(out_dir, exist_ok=True)
 
     password = read_password(args)
     
@@ -211,7 +280,11 @@ def cmd_decrypt(args):
 
         fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)) or ".", prefix=".hufcrypt_dec_")
         os.close(fd)
-        
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+
         try:
             with utils.monitor():
                 with open(tmp_path, "wb") as f_out:
@@ -245,24 +318,46 @@ def cmd_arch(args):
         ext = ".tzam"
 
     out = args.output or (args.input.rstrip("/") + ext)
-    
-    fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)) or ".", prefix=".hufcrypt_arch_")
+    out_dir = os.path.dirname(os.path.abspath(out)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_arch_")
     os.close(fd)
+    try:
+        os.chmod(tmp_path, 0o600)
+    except OSError:
+        pass
     
+    pwd_path = out + ".password.txt"
+    pwd_written = False
+    replaced = False
     try:
         with utils.monitor():
             with open(tmp_path, "wb") as f_out:
                 arch.create_tzam(args.input, f_out, password, args.format, args.comp, args.quiet)
+
+        # Save generated password before replacing/committing output.
+        if is_gen:
+            utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
+            pwd_written = True
+
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, out)
+        replaced = True
     except Exception as e:
-        if os.path.exists(tmp_path): os.unlink(tmp_path)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        if is_gen and pwd_written and not replaced:
+            try:
+                if os.path.exists(pwd_path):
+                    os.unlink(pwd_path)
+            except OSError:
+                pass
         utils.print_error(str(e))
         return 2
-        
-    if is_gen:
-        pwd_path = out + ".password.txt"
-        utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
 
     if not args.quiet:
         utils.print_success(f"Archive Created -> {out}")
@@ -272,6 +367,17 @@ def cmd_unarch(args):
     check_input(args.input)
     with open(args.input, "rb") as f:
         header = f.read(24)
+
+    # Reject non-TZAM inputs early with a clear error (extract_tzam would also fail,
+    # but this gives a better CLI message and avoids confusing "inner compression" errors).
+    is_tzam = (
+        header.startswith(b"HUFS")
+        or header[:4] in (huf8.MAGIC, huf8.MAGIC_PRO)
+        or header[16:20] in (huf7.MAGIC, huf7.MAGIC_M, huf6.MAGIC, huf6.MAGIC_M)
+    )
+    if not is_tzam:
+        raise SystemExit("[-] Not a TZAM archive (unknown format)")
+
     password = None if header.startswith(b"HUFS") else read_password(args)
     
     out_dir = args.path or args.output
@@ -294,79 +400,167 @@ def cmd_unarch(args):
 
 def cmd_convert(args):
     check_input(args.input)
-    
+
     with open(args.input, "rb") as f_in:
         header = f_in.read(24)
-        
-    password = None if header.startswith(b"HUFS") else read_password(args)
-    
+
+    # Convert is for TZAM/HUFCRYPT archives only (has inner compression layer).
+    is_tzam = (
+        header.startswith(b"HUFS")
+        or header[:4] in (huf8.MAGIC, huf8.MAGIC_PRO)
+        or header[16:20] in (huf7.MAGIC, huf7.MAGIC_M, huf6.MAGIC, huf6.MAGIC_M)
+    )
+    if not is_tzam:
+        raise ValueError("Not a TZAM archive (unknown format)")
+
+    src_encrypted = not header.startswith(b"HUFS")
+    dst_encrypted = args.format in ENCRYPTED_FORMATS
+    is_gen = False
+    if src_encrypted or dst_encrypted:
+        # If source is encrypted, read password. If only destination is encrypted,
+        # also need a password to encrypt the new archive.
+        password, is_gen = _resolve_password(args, is_encrypt=(not src_encrypted and dst_encrypted))
+    else:
+        password = None
+
+    out = args.output
+    if not out:
+        if args.format in ENCRYPTED_FORMATS:
+            if args.input.endswith(".tzam.enc"):
+                out = args.input
+            elif args.input.endswith(".tzam"):
+                out = args.input[:-5] + ".tzam.enc"
+            else:
+                out = args.input + ".tzam.enc"
+        else:
+            if args.input.endswith(".tzam.enc"):
+                out = args.input[:-4]  # -> .tzam
+            elif args.input.endswith(".tzam"):
+                out = args.input
+            else:
+                out = args.input + ".tzam"
+    out_dir = os.path.dirname(os.path.abspath(out)) or '.'
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Avoid in-place random-password conversion: it would overwrite source and
+    # require replacing password sidecar before the archive is safely committed.
+    if is_gen and dst_encrypted and os.path.abspath(out) == os.path.abspath(args.input):
+        raise ValueError("Refusing in-place convert with generated password; specify -o")
+
     with open(args.input, "rb") as f_in:
         f_in.seek(0)
-        
-        tmp_comp = tempfile.NamedTemporaryFile(delete=False)
-        tmp_comp_path = tmp_comp.name
-        
+
+        fd, tmp_comp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_comp_")
+        os.close(fd)
+        try:
+            os.chmod(tmp_comp_path, 0o600)
+        except OSError:
+            pass
+
         try:
             with utils.monitor():
-                if header.startswith(b"HUFS"):
-                    huf.decompress_stream(f_in, tmp_comp, args.quiet)
-                    algo = None
-                elif header[0:4] in (huf8.MAGIC, huf8.MAGIC_PRO):
-                    magic = header[0:4]
-                    if magic == huf8.MAGIC_PRO:
-                        huf8.decrypt_huf8pro_stream(f_in, tmp_comp, password, magic, args.quiet)
+                with open(tmp_comp_path, "wb") as tmp_comp:
+                    if header.startswith(b"HUFS"):
+                        huf.decompress_stream(f_in, tmp_comp, args.quiet)
+                    elif header[0:4] in (huf8.MAGIC, huf8.MAGIC_PRO):
+                        magic = header[0:4]
+                        if magic == huf8.MAGIC_PRO:
+                            huf8.decrypt_huf8pro_stream(f_in, tmp_comp, password, magic, args.quiet)
+                        else:
+                            huf8.decrypt_huf8_stream(f_in, tmp_comp, password, magic, args.quiet)
+                    elif header[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
+                        magic = header[16:20]
+                        huf7.decrypt_huf7_stream(f_in, tmp_comp, password, magic, args.quiet)
+                    elif header[16:20] in (huf6.MAGIC, huf6.MAGIC_M):
+                        magic = header[16:20]
+                        huf6.decrypt_huf6_stream(f_in, tmp_comp, password, magic, args.quiet)
                     else:
-                        huf8.decrypt_huf8_stream(f_in, tmp_comp, password, magic, args.quiet)
-                    algo = True
-                elif header[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
-                    magic = header[16:20]
-                    huf7.decrypt_huf7_stream(f_in, tmp_comp, password, magic, args.quiet)
-                    algo = True
-                elif header[16:20] in (huf6.MAGIC, huf6.MAGIC_M):
-                    magic = header[16:20]
-                    huf6.decrypt_huf6_stream(f_in, tmp_comp, password, magic, args.quiet)
-                    algo = True
-                else:
-                    raise ValueError("Unknown format or corrupted file")
-                    
-            tmp_comp.close()
-            
-            if algo:
-                tmp_comp = tempfile.NamedTemporaryFile(delete=False)
-                tmp_tar_path = tmp_comp.name
-                tmp_comp.close()
-                with open(tmp_comp_path, "rb") as f_c, open(tmp_tar_path, "wb") as f_t:
-                    sniff = f_c.read(6)
-                    f_c.seek(0)
-                    detected = compressor.sniff_compression(sniff)
-                    if not detected: raise ValueError("Unknown inner compression")
-                    compressor.decompress_stream(f_c, f_t, detected, args.quiet)
-            else:
-                tmp_tar_path = tmp_comp_path
-                
-            out = args.output
-            if not out:
-                if args.format in ENCRYPTED_FORMATS:
-                    out = args.input.replace(".tzam", ".tzam.enc")
-                    if not out.endswith(".enc"): out = args.input + ".tzam.enc"
-                else:
-                    out = args.input.replace(".tzam.enc", ".tzam")
-                    if not out.endswith(".tzam"): out = args.input + ".tzam"
+                        raise ValueError("Unknown format or corrupted file")
 
-            with utils.monitor():
-                with open(tmp_tar_path, "rb") as f_tar, open(out, "wb") as f_out:
-                    if args.format == "huf": huf.compress_stream(f_tar, f_out, args.quiet)
-                    elif args.format == "huf6": huf6.encrypt_huf6_stream(f_tar, f_out, password, huf6.MAGIC, args.quiet)
-                    elif args.format == "huf6m": huf6.encrypt_huf6_stream(f_tar, f_out, password, huf6.MAGIC_M, args.quiet)
-                    elif args.format == "huf7": huf7.encrypt_huf7_stream(f_tar, f_out, password, huf7.MAGIC, args.quiet)
-                    elif args.format == "huf7m": huf7.encrypt_huf7_stream(f_tar, f_out, password, huf7.MAGIC_M, args.quiet)
-                    elif args.format == "huf8": huf8.encrypt_huf8_stream(f_tar, f_out, password, huf8.MAGIC, args.quiet)
-                    elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_tar, f_out, password, huf8.MAGIC_PRO, args.quiet)
-                
+            # Unwrap inner compression layer (create_tzam always applies one).
+            fd, tmp_tar_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_tar_")
+            os.close(fd)
+            try:
+                os.chmod(tmp_tar_path, 0o600)
+            except OSError:
+                pass
+            with open(tmp_comp_path, "rb") as f_c, open(tmp_tar_path, "wb") as f_t:
+                sniff = f_c.read(6)
+                f_c.seek(0)
+                detected = compressor.sniff_compression(sniff)
+                if not detected:
+                    raise ValueError("Unknown inner compression")
+                compressor.decompress_stream(f_c, f_t, detected, args.quiet)
+
+            # Re-apply inner compression (same structure as create_tzam).
+            fd, tmp_recomp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_recomp_")
+            os.close(fd)
+            try:
+                os.chmod(tmp_recomp_path, 0o600)
+            except OSError:
+                pass
+            with open(tmp_tar_path, "rb") as f_tar_in, open(tmp_recomp_path, "wb") as f_recomp:
+                compressor.compress_stream(f_tar_in, f_recomp, args.comp, args.quiet)
+
+            fd, tmp_out_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_conv_")
+            os.close(fd)
+            try:
+                os.chmod(tmp_out_path, 0o600)
+            except OSError:
+                pass
+            pwd_path = out + ".password.txt"
+            pwd_written = False
+            replaced = False
+            try:
+                with utils.monitor():
+                    with open(tmp_recomp_path, "rb") as f_payload, open(tmp_out_path, "wb") as f_out:
+                        if args.format == "huf": huf.compress_stream(f_payload, f_out, args.quiet)
+                        elif args.format == "huf6": huf6.encrypt_huf6_stream(f_payload, f_out, password, huf6.MAGIC, args.quiet)
+                        elif args.format == "huf6m": huf6.encrypt_huf6_stream(f_payload, f_out, password, huf6.MAGIC_M, args.quiet)
+                        elif args.format == "huf7": huf7.encrypt_huf7_stream(f_payload, f_out, password, huf7.MAGIC, args.quiet)
+                        elif args.format == "huf7m": huf7.encrypt_huf7_stream(f_payload, f_out, password, huf7.MAGIC_M, args.quiet)
+                        elif args.format == "huf8": huf8.encrypt_huf8_stream(f_payload, f_out, password, huf8.MAGIC, args.quiet)
+                        elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_payload, f_out, password, huf8.MAGIC_PRO, args.quiet)
+                        else:
+                            raise ValueError("Unknown format")
+
+                if is_gen and dst_encrypted:
+                    utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
+                    pwd_written = True
+
+                os.chmod(tmp_out_path, 0o600)
+                os.replace(tmp_out_path, out)
+                replaced = True
+            except Exception:
+                if os.path.exists(tmp_out_path):
+                    try:
+                        os.unlink(tmp_out_path)
+                    except OSError:
+                        pass
+                # Cleanup password file only when conversion did not complete.
+                if pwd_written and not replaced:
+                    # For in-place conversion, keep original file but remove stale password file.
+                    try:
+                        if os.path.exists(pwd_path):
+                            os.unlink(pwd_path)
+                    except OSError:
+                        pass
+                # Don't leave a converted archive behind if password persistence failed.
+                if is_gen and dst_encrypted and not replaced and os.path.exists(out) and os.path.abspath(out) != os.path.abspath(args.input):
+                    try:
+                        os.unlink(out)
+                    except OSError:
+                        pass
+                raise
+
+            if is_gen and dst_encrypted:
+                utils.print_warning(f"Generated password saved to: {pwd_path}")
+
         finally:
             if os.path.exists(tmp_comp_path): os.unlink(tmp_comp_path)
             if 'tmp_tar_path' in locals() and tmp_tar_path != tmp_comp_path and os.path.exists(tmp_tar_path): os.unlink(tmp_tar_path)
-            
+            if 'tmp_recomp_path' in locals() and os.path.exists(tmp_recomp_path): os.unlink(tmp_recomp_path)
+
     if not args.quiet: utils.print_success(f"Converted -> {out}")
     return 0
 

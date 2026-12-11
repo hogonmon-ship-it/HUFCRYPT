@@ -41,7 +41,7 @@ def run_tests(keep_dir=False):
     
     passed = 0
     failed = 0
-    total_tests = 74
+    total_tests = 0  # counted dynamically via EXPECTED_TOTAL? no; use running count in messages
 
     sys_cpu_samples = []
     proc_cpu_samples = []
@@ -82,20 +82,22 @@ def run_tests(keep_dir=False):
     monitor_thread.start()
     
     def log_pass(name):
-        nonlocal passed
+        nonlocal passed, total_tests
         passed += 1
-        print(f"  {utils.colorize('[PASS]', utils.C_GREEN)} {name} ({passed}/{total_tests})")
+        total_tests += 1
+        print(f"  {utils.colorize('[PASS]', utils.C_GREEN)} {name} ({total_tests})")
 
     def log_fail(name, msg=""):
-        nonlocal failed
+        nonlocal failed, total_tests
         failed += 1
-        current = passed + failed
-        print(f"  {utils.colorize('[FAIL]', utils.C_RED)} {name} ({current}/{total_tests}) - {msg}")
-        
+        total_tests += 1
+        print(f"  {utils.colorize('[FAIL]', utils.C_RED)} {name} ({total_tests}) - {msg}")
+
     def log_skip(name, reason):
-        nonlocal passed
+        nonlocal passed, total_tests
         passed += 1
-        print(f"  {utils.colorize('[SKIP]', utils.C_YELLOW)} {name} ({passed}/{total_tests}) - {reason}")
+        total_tests += 1
+        print(f"  {utils.colorize('[SKIP]', utils.C_YELLOW)} {name} ({total_tests}) - {reason}")
 
     def assert_raises(exc_type, func, *args, **kwargs):
         try:
@@ -276,6 +278,293 @@ def run_tests(keep_dir=False):
             else: log_fail("Tar Slip Protection", f"Failed to block: {msg}")
         except Exception as e: log_fail("Tar Slip Protection", str(e))
 
+        # Absolute path
+        try:
+            evil_buf = io.BytesIO()
+            with tarfile.open(fileobj=evil_buf, mode="w") as tar:
+                info = tarfile.TarInfo(name="/abs.txt")
+                info.size = 1
+                tar.addfile(info, io.BytesIO(b"x"))
+            os.makedirs("evil_out_abs", exist_ok=True)
+            success, msg = assert_raises(ValueError, arch._safe_extract, tarfile.open(fileobj=io.BytesIO(evil_buf.getvalue()), mode='r'), "evil_out_abs")
+            log_pass("Tar Absolute Path Rejected") if success else log_fail("Tar Absolute Path Rejected", msg)
+        except Exception as e:
+            log_fail("Tar Absolute Path Rejected", str(e))
+
+        # Symlink entry
+        try:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                info = tarfile.TarInfo(name="link")
+                info.type = tarfile.SYMTYPE
+                info.linkname = "target"
+                tar.addfile(info)
+            os.makedirs("evil_out_link", exist_ok=True)
+            success, msg = assert_raises(ValueError, arch._safe_extract, tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r'), "evil_out_link")
+            log_pass("Tar Symlink Rejected") if success else log_fail("Tar Symlink Rejected", msg)
+        except Exception as e:
+            log_fail("Tar Symlink Rejected", str(e))
+
+        # Hardlink entry
+        try:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                info = tarfile.TarInfo(name="hard")
+                info.type = tarfile.LNKTYPE
+                info.linkname = "target"
+                tar.addfile(info)
+            os.makedirs("evil_out_hard", exist_ok=True)
+            success, msg = assert_raises(ValueError, arch._safe_extract, tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r'), "evil_out_hard")
+            log_pass("Tar Hardlink Rejected") if success else log_fail("Tar Hardlink Rejected", msg)
+        except Exception as e:
+            log_fail("Tar Hardlink Rejected", str(e))
+
+        # Duplicate entry
+        try:
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w") as tar:
+                info = tarfile.TarInfo(name="dup.txt"); info.size = 1; tar.addfile(info, io.BytesIO(b"1"))
+                info = tarfile.TarInfo(name="dup.txt"); info.size = 1; tar.addfile(info, io.BytesIO(b"2"))
+            os.makedirs("evil_out_dup", exist_ok=True)
+            success, msg = assert_raises(ValueError, arch._safe_extract, tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r'), "evil_out_dup")
+            log_pass("Tar Duplicate Entry Rejected") if success else log_fail("Tar Duplicate Entry Rejected", msg)
+        except Exception as e:
+            log_fail("Tar Duplicate Entry Rejected", str(e))
+
+        # Symlinked parent in destination
+        try:
+            base = os.path.abspath("evil_out_parent")
+            os.makedirs(base, exist_ok=True)
+            real = os.path.abspath("evil_real")
+            os.makedirs(real, exist_ok=True)
+            outside = os.path.join(os.path.abspath('.'), 'outside.txt')
+            with open(outside, 'wb') as f: f.write(b'old')
+            os.symlink(real, os.path.join(base, 'dir'))
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode='w') as tar:
+                info = tarfile.TarInfo(name='dir/file.txt'); data=b'new'; info.size=len(data); tar.addfile(info, io.BytesIO(data))
+            success, msg = assert_raises(ValueError, arch._safe_extract, tarfile.open(fileobj=io.BytesIO(buf.getvalue()), mode='r'), base)
+            ok = success and os.path.exists(outside) and open(outside,'rb').read()==b'old'
+            log_pass("Tar Symlink-Parent Path Blocked") if ok else log_fail("Tar Symlink-Parent Path Blocked", msg)
+        except Exception as e:
+            log_fail("Tar Symlink-Parent Path Blocked", str(e))
+
+
+        # =================================================================
+        print(f"\n{utils.colorize('5b. Format/Container Hardening Regressions', utils.C_CYAN)}")
+
+        # HUFS: missing terminator
+        try:
+            bad = io.BytesIO(b"HUFS")
+            success, _ = assert_raises(ValueError, huf.decompress_stream, bad, io.BytesIO(), quiet=True)
+            log_pass("HUFS Missing Terminator Rejected") if success else log_fail("HUFS Missing Terminator Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUFS Missing Terminator Rejected", str(e))
+
+        # HUFS: trailing data
+        try:
+            buf = io.BytesIO(); huf.compress_stream(io.BytesIO(text_data), buf, True)
+            bad = io.BytesIO(buf.getvalue() + b"X")
+            success, _ = assert_raises(ValueError, huf.decompress_stream, bad, io.BytesIO(), quiet=True)
+            log_pass("HUFS Trailing Data Rejected") if success else log_fail("HUFS Trailing Data Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUFS Trailing Data Rejected", str(e))
+
+        # HUFS: truncated header
+        try:
+            bad = io.BytesIO(b"HUFS" + b"\x00")
+            success, _ = assert_raises(ValueError, huf.decompress_stream, bad, io.BytesIO(), quiet=True)
+            log_pass("HUFS Truncated Header Rejected") if success else log_fail("HUFS Truncated Header Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUFS Truncated Header Rejected", str(e))
+
+        # HUFS: empty valid stream
+        try:
+            out = io.BytesIO(); huf.decompress_stream(io.BytesIO(b"HUFS" + b"\x00\x00\x00\x00"), out, True)
+            log_pass("HUFS Empty Stream Accepted") if out.getvalue() == b"" else log_fail("HUFS Empty Stream Accepted", "Wrong output")
+        except Exception as e:
+            log_fail("HUFS Empty Stream Accepted", str(e))
+
+        # HUF6: single-symbol roundtrip
+        try:
+            data = b"Z" * 1024
+            enc = io.BytesIO(); huf6.encrypt_huf6_stream(io.BytesIO(data), enc, "pwd", huf6.MAGIC, True)
+            dec = io.BytesIO(); huf6.decrypt_huf6_stream(io.BytesIO(enc.getvalue()), dec, "pwd", huf6.MAGIC, True)
+            log_pass("HUF6 Single-Symbol Roundtrip") if dec.getvalue() == data else log_fail("HUF6 Single-Symbol Roundtrip", "Mismatch")
+        except Exception as e:
+            log_fail("HUF6 Single-Symbol Roundtrip", str(e))
+
+        # HUF6: truncated file
+        try:
+            enc = io.BytesIO(); huf6.encrypt_huf6_stream(io.BytesIO(text_data), enc, "pwd", huf6.MAGIC, True)
+            bad = io.BytesIO(enc.getvalue()[:40])
+            success, _ = assert_raises(ValueError, huf6.decrypt_huf6_stream, bad, io.BytesIO(), "pwd", huf6.MAGIC, True)
+            log_pass("HUF6 Truncated File Rejected") if success else log_fail("HUF6 Truncated File Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF6 Truncated File Rejected", str(e))
+
+        # HUF6: wrong magic/signature
+        try:
+            enc = io.BytesIO(); huf6.encrypt_huf6_stream(io.BytesIO(text_data), enc, "pwd", huf6.MAGIC, True)
+            blob = bytearray(enc.getvalue()); blob[16:20] = b"BAD!"
+            success, _ = assert_raises(ValueError, huf6.decrypt_huf6_stream, io.BytesIO(bytes(blob)), io.BytesIO(), "pwd", huf6.MAGIC, True)
+            log_pass("HUF6 Wrong Magic Rejected") if success else log_fail("HUF6 Wrong Magic Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF6 Wrong Magic Rejected", str(e))
+
+        # HUF6: metadata tamper (new format) must fail auth
+        try:
+            enc = io.BytesIO(); huf6.encrypt_huf6_stream(io.BytesIO(text_data), enc, "pwd", huf6.MAGIC, True)
+            blob = bytearray(enc.getvalue())
+            # flip a bit in first chunk header (after salt+magic)
+            blob[24] ^= 0x01
+            success, _ = assert_raises(ValueError, huf6.decrypt_huf6_stream, io.BytesIO(bytes(blob)), io.BytesIO(), "pwd", huf6.MAGIC, True)
+            log_pass("HUF6 Metadata Tamper Rejected") if success else log_fail("HUF6 Metadata Tamper Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF6 Metadata Tamper Rejected", str(e))
+
+        # HUF6: trailing data after MAC rejected
+        try:
+            enc = io.BytesIO(); huf6.encrypt_huf6_stream(io.BytesIO(text_data), enc, "pwd", huf6.MAGIC, True)
+            bad = io.BytesIO(enc.getvalue() + b"TRAIL")
+            success, _ = assert_raises(ValueError, huf6.decrypt_huf6_stream, bad, io.BytesIO(), "pwd", huf6.MAGIC, True)
+            log_pass("HUF6 Trailing Data Rejected") if success else log_fail("HUF6 Trailing Data Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF6 Trailing Data Rejected", str(e))
+
+        # HUF6: legacy-compatible decrypt still works
+        try:
+            def legacy_encrypt_huf6(in_fileobj, out_fileobj, password, magic_bytes):
+                chunk = in_fileobj.read()
+                salt = os.urandom(utils.SALT_LEN)
+                data_key, tree_key, mac_key = huf6.derive_keys(password, salt)
+                perm = huf6.make_permutation(data_key)
+                out_fileobj.write(salt + magic_bytes)
+                mac = __import__('hashlib').blake2b(key=mac_key, digest_size=32)
+                mac.update(salt + magic_bytes)
+                prev_block = huf6.round_key(data_key, 0)
+                block_counter = 1
+                tree = huf6.build_tree(chunk)
+                codes = huf6.make_codes(tree)
+                huff_bits = "".join(codes[b] for b in chunk)
+                noise = huf6.bits_from_bytes(os.urandom((len(huff_bits) + 7) // 8))[:len(huff_bits)]
+                noisy = "".join(d + n for d, n in zip(huff_bits, noise))
+                pad = (256 - (len(noisy) + 1) % 256) % 256
+                stream = noisy + "1" + huf6.bits_from_bytes(os.urandom((pad + 7) // 8))[:pad]
+                cipher_bits = []
+                for idx in range(0, len(stream), 256):
+                    block = stream[idx:idx + 256]
+                    permuted = "".join(block[i] for i in perm)
+                    chained = huf6.xor_bits(permuted, prev_block)
+                    cipher = huf6.xor_bits(chained, huf6.round_key(data_key, block_counter))
+                    cipher_bits.append(cipher)
+                    prev_block = cipher
+                    block_counter += 1
+                cipher_bytes = huf6.bytes_from_bits("".join(cipher_bits))
+                tree_bits = huf6.tree_to_bits(tree)
+                tree_padded = tree_bits + "0" * ((8 - len(tree_bits) % 8) % 8)
+                tree_bytes = huf6.bytes_from_bits(tree_padded)
+                out_fileobj.write(__import__('struct').pack(">IIIII", len(chunk), len(tree_bits), len(noisy), len(tree_bytes), len(cipher_bytes)))
+                out_fileobj.write(tree_bytes)
+                out_fileobj.write(cipher_bytes)
+                mac.update(tree_bytes); mac.update(cipher_bytes)
+                out_fileobj.write(__import__('struct').pack(">I", 0))
+                out_fileobj.write(mac.digest())
+
+            src = b"legacy-compat" * 200
+            enc = io.BytesIO(); legacy_encrypt_huf6(io.BytesIO(src), enc, "pw", huf6.MAGIC)
+            dec = io.BytesIO(); huf6.decrypt_huf6_stream(io.BytesIO(enc.getvalue()), dec, "pw", huf6.MAGIC, True)
+            log_pass("HUF6 Legacy Format Decrypt") if dec.getvalue() == src else log_fail("HUF6 Legacy Format Decrypt", "Mismatch")
+        except Exception as e:
+            log_fail("HUF6 Legacy Format Decrypt", str(e))
+
+        # HUF7: trailing data
+        try:
+            enc = io.BytesIO(); huf7.encrypt_huf7_stream(io.BytesIO(text_data), enc, "pwd", huf7.MAGIC, True)
+            bad = io.BytesIO(enc.getvalue() + b"Z")
+            success, _ = assert_raises(ValueError, huf7.decrypt_huf7_stream, bad, io.BytesIO(), "pwd", huf7.MAGIC, True)
+            log_pass("HUF7 Trailing Data Rejected") if success else log_fail("HUF7 Trailing Data Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF7 Trailing Data Rejected", str(e))
+
+        # HUF7: truncated
+        try:
+            enc = io.BytesIO(); huf7.encrypt_huf7_stream(io.BytesIO(text_data), enc, "pwd", huf7.MAGIC, True)
+            bad = io.BytesIO(enc.getvalue()[:30])
+            success, _ = assert_raises(ValueError, huf7.decrypt_huf7_stream, bad, io.BytesIO(), "pwd", huf7.MAGIC, True)
+            log_pass("HUF7 Truncated File Rejected") if success else log_fail("HUF7 Truncated File Rejected", "Accepted")
+        except Exception as e:
+            log_fail("HUF7 Truncated File Rejected", str(e))
+
+        # HUF8: trailing data / truncated / bad params
+        try:
+            enc = io.BytesIO(); huf8.encrypt_huf8_stream(io.BytesIO(text_data), enc, "pwd", huf8.MAGIC, True)
+            good = enc.getvalue()
+            success, _ = assert_raises(ValueError, huf8.decrypt_huf8_stream, io.BytesIO(good + b"X"), io.BytesIO(), "pwd", huf8.MAGIC, True)
+            log_pass("HUF8 Trailing Data Rejected") if success else log_fail("HUF8 Trailing Data Rejected", "Accepted")
+
+            success, _ = assert_raises(ValueError, huf8.decrypt_huf8_stream, io.BytesIO(good[:40]), io.BytesIO(), "pwd", huf8.MAGIC, True)
+            log_pass("HUF8 Truncated File Rejected") if success else log_fail("HUF8 Truncated File Rejected", "Accepted")
+
+            # bad KDF params (huge memory)
+            blob = bytearray(good)
+            # struct >4s16sIIII32s16s => t_cost at offset 20, m_cost at 24, par at 28
+            blob[20:24] = (3).to_bytes(4, 'big')
+            blob[24:28] = (999999999).to_bytes(4, 'big')
+            blob[28:32] = (4).to_bytes(4, 'big')
+            success, _ = assert_raises(ValueError, huf8.decrypt_huf8_stream, io.BytesIO(bytes(blob)), io.BytesIO(), "pwd", huf8.MAGIC, True)
+            log_pass("HUF8 Bad KDF Params Rejected") if success else log_fail("HUF8 Bad KDF Params Rejected", "Accepted")
+        except ImportError as e:
+            log_skip("HUF8 Trailing Data Rejected", "Missing deps")
+            log_skip("HUF8 Truncated File Rejected", "Missing deps")
+            log_skip("HUF8 Bad KDF Params Rejected", "Missing deps")
+        except Exception as e:
+            log_fail("HUF8 Hardening Checks", str(e))
+
+        # HUF8PRO trailing data
+        try:
+            enc = io.BytesIO(); huf8.encrypt_huf8pro_stream(io.BytesIO(text_data), enc, "pwd", huf8.MAGIC_PRO, True)
+            good = enc.getvalue()
+            success, _ = assert_raises(ValueError, huf8.decrypt_huf8pro_stream, io.BytesIO(good + b"X"), io.BytesIO(), "pwd", huf8.MAGIC_PRO, True)
+            log_pass("HUF8PRO Trailing Data Rejected") if success else log_fail("HUF8PRO Trailing Data Rejected", "Accepted")
+        except ImportError as e:
+            log_skip("HUF8PRO Trailing Data Rejected", "Missing deps")
+        except Exception as e:
+            log_fail("HUF8PRO Trailing Data Rejected", str(e))
+
+        # Compressors: trailing/concat rejection
+        for algo in ["gz", "xz"]:
+            try:
+                buf = io.BytesIO(); compressor.compress_stream(io.BytesIO(text_data), buf, algo, True)
+                bad = io.BytesIO(buf.getvalue() + b"TRAIL")
+                success, _ = assert_raises((ValueError, OSError, EOFError), compressor.decompress_stream, bad, io.BytesIO(), algo, True)
+                log_pass(f"{algo.upper()} Trailing Data Rejected") if success else log_fail(f"{algo.upper()} Trailing Data Rejected", "Accepted")
+            except Exception as e:
+                log_fail(f"{algo.upper()} Trailing Data Rejected", str(e))
+
+        # XZ concatenated streams rejected
+        try:
+            import lzma as _lzma
+            b = io.BytesIO()
+            with _lzma.LZMAFile(b, 'w') as f: f.write(b'a'*100)
+            with _lzma.LZMAFile(b, 'w') as f: f.write(b'b'*100)
+            success, _ = assert_raises(ValueError, compressor.decompress_stream, io.BytesIO(b.getvalue()), io.BytesIO(), "xz", True)
+            log_pass("XZ Concatenated Streams Rejected") if success else log_fail("XZ Concatenated Streams Rejected", "Accepted")
+        except Exception as e:
+            log_fail("XZ Concatenated Streams Rejected", str(e))
+
+        # ZST trailing data rejected (if available)
+        try:
+            buf = io.BytesIO(); compressor.compress_stream(io.BytesIO(text_data), buf, "zst", True)
+            bad = io.BytesIO(buf.getvalue() + b"TRAIL")
+            success, _ = assert_raises(Exception, compressor.decompress_stream, bad, io.BytesIO(), "zst", True)
+            log_pass("ZST Trailing Data Rejected") if success else log_fail("ZST Trailing Data Rejected", "Accepted")
+        except ValueError as e:
+            if "missing" in str(e).lower(): log_skip("ZST Trailing Data Rejected", "Library not installed")
+            else: log_fail("ZST Trailing Data Rejected", str(e))
+        except Exception as e:
+            log_fail("ZST Trailing Data Rejected", str(e))
+
         # =================================================================
         print(f"\n{utils.colorize('6. CLI Operations', utils.C_CYAN)}")
         with open("pwd.txt", "w") as f: f.write("my_secret_password\n")
@@ -296,6 +585,50 @@ def run_tests(keep_dir=False):
         
         env = os.environ.copy()
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        # In-place convert with generated password must be refused (safety)
+        try:
+            # prepare source archive
+            subprocess.run([sys.executable, script_path, "arch", "huf8", "test_dir", "-o", "conv_inplace.tzam.enc", "-p", "pwd", "-q"], check=True, capture_output=True, env=env)
+            res = subprocess.run([sys.executable, script_path, "convert", "conv_inplace.tzam.enc", "huf8", "-rp", "-q"], capture_output=True, env=env)
+            if res.returncode != 0:
+                log_pass("CLI Convert Refuses In-Place Random Password")
+            else:
+                log_fail("CLI Convert Refuses In-Place Random Password", "Unexpected success")
+        except Exception as e:
+            log_fail("CLI Convert Refuses In-Place Random Password", str(e))
+
+        # Non-TZAM input to convert should fail clearly
+        try:
+            with open("not_archive.bin", "wb") as f: f.write(b"NOT_A_TZAM")
+            res = subprocess.run([sys.executable, script_path, "convert", "not_archive.bin", "huf", "-q"], capture_output=True, env=env)
+            if res.returncode != 0:
+                log_pass("CLI Convert Rejects Non-TZAM Input")
+            else:
+                log_fail("CLI Convert Rejects Non-TZAM Input", "Unexpected success")
+        except Exception as e:
+            log_fail("CLI Convert Rejects Non-TZAM Input", str(e))
+
+        # Unarch non-TZAM input should fail clearly
+        try:
+            res = subprocess.run([sys.executable, script_path, "unarch", "not_archive.bin", "-pth", "out_bad", "-q"], capture_output=True, env=env)
+            if res.returncode != 0:
+                log_pass("CLI Unarch Rejects Non-TZAM Input")
+            else:
+                log_fail("CLI Unarch Rejects Non-TZAM Input", "Unexpected success")
+        except Exception as e:
+            log_fail("CLI Unarch Rejects Non-TZAM Input", str(e))
+
+        # Password file with control chars should be rejected
+        try:
+            with open("badpwd.txt", "wb") as f: f.write(b"abc\r\n")
+            res = subprocess.run([sys.executable, script_path, "enc", "huf8", "test_text.txt", "-o", "badpwd.enc", "-pf", "badpwd.txt", "-q"], capture_output=True, env=env)
+            if res.returncode != 0:
+                log_pass("CLI Rejects Control Chars In Password File")
+            else:
+                log_fail("CLI Rejects Control Chars In Password File", "Unexpected success")
+        except Exception as e:
+            log_fail("CLI Rejects Control Chars In Password File", str(e))
 
         for cmd, name in cli_tests:
             try:
@@ -340,10 +673,8 @@ def run_tests(keep_dir=False):
         
         print("\n" + "="*60)
         total = passed + failed
-        if failed == 0 and total == total_tests:
+        if failed == 0:
             print(utils.colorize(f"SUCCESS: All {total} tests passed perfectly!", utils.C_GREEN + utils.C_BOLD))
-        elif failed == 0:
-            print(utils.colorize(f"SUCCESS: All {total} tests passed (expected {total_tests}).", utils.C_YELLOW + utils.C_BOLD))
         else:
             print(utils.colorize(f"WARNING: {failed} out of {total} tests failed.", utils.C_RED + utils.C_BOLD))
             

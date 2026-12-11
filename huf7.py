@@ -49,34 +49,57 @@ def encrypt_huf7_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
 def decrypt_huf7_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
     salt = in_fileobj.read(SALT_LEN)
     magic = in_fileobj.read(4)
-    if magic != magic_bytes: raise ValueError("Invalid signature")
-    
+    if len(salt) < SALT_LEN or len(magic) < 4:
+        raise ValueError("Truncated file")
+    if magic != magic_bytes:
+        raise ValueError("Invalid signature")
+
     key = derive_key_sha(password, salt)
-    
+
     in_fileobj.seek(0, 2)
     total_file_size = in_fileobj.tell()
     cipher_size = total_file_size - SALT_LEN - 4 - TAG_LEN
+    if cipher_size < 0:
+        raise ValueError("Truncated file")
+    if cipher_size > 1024 * 1024 * 1024 * 1024:
+        raise ValueError("Invalid file size")
+
+    # Pass 1: authenticate ciphertext before writing any plaintext.
     in_fileobj.seek(SALT_LEN + 4)
-    
     mac = hashlib.blake2b(key=key, digest_size=32)
     mac.update(magic_bytes)
-    
-    n = 0
+
     remaining = cipher_size
     while remaining > 0:
         read_size = min(CHUNK_SIZE, remaining)
         chunk = in_fileobj.read(read_size)
-        if not chunk: break
-        
+        if not chunk:
+            raise ValueError("Truncated file")
         mac.update(chunk)
-        stream = hashlib.shake_256(key + n.to_bytes(8, "big")).digest(len(chunk))
-        out_fileobj.write(bytes(a ^ b for a, b in zip(chunk, stream)))
-        
         remaining -= len(chunk)
-        n += 1
-        progress("Decrypting", n, max(1, cipher_size // CHUNK_SIZE), quiet)
-        
+
     expected_mac = in_fileobj.read(TAG_LEN)
+    if len(expected_mac) != TAG_LEN:
+        raise ValueError("Truncated file")
+    extra = in_fileobj.read(1)
+    if extra:
+        raise ValueError("Invalid file structure (trailing data)")
     if not mac_equal(mac.digest(), expected_mac):
         raise ValueError("Authentication failed")
+
+    # Pass 2: decrypt after authentication.
+    in_fileobj.seek(SALT_LEN + 4)
+    n = 0
+    remaining = cipher_size
+    total_chunks = max(1, (cipher_size + CHUNK_SIZE - 1) // CHUNK_SIZE)
+    while remaining > 0:
+        read_size = min(CHUNK_SIZE, remaining)
+        chunk = in_fileobj.read(read_size)
+        if not chunk:
+            raise ValueError("Truncated file")
+        stream = hashlib.shake_256(key + n.to_bytes(8, "big")).digest(len(chunk))
+        out_fileobj.write(bytes(a ^ b for a, b in zip(chunk, stream)))
+        remaining -= len(chunk)
+        n += 1
+        progress("Decrypting", n, total_chunks, quiet)
     progress("Decrypting", 100, 100, quiet)
