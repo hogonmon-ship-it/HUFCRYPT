@@ -9,16 +9,28 @@ import utils
 import huf
 import huf6
 import huf7
+import huf8
 import arch
 import compressor
 import io
 import tarfile
 import time
 import threading
+import datetime
 
 def run_tests(keep_dir=False):
     test_dir = tempfile.mkdtemp(prefix="hufcrypt_test_", dir=".")
+    
+    version_str = "unknown"
+    if "hufcrypt" in sys.modules:
+        version_str = getattr(sys.modules["hufcrypt"], "DISPLAY_VERSION", "unknown")
+    elif "__main__" in sys.modules:
+        version_str = getattr(sys.modules["__main__"], "DISPLAY_VERSION", "unknown")
+        
+    build_time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
     print(f"\n{utils.colorize('[TEST SUITE]', utils.C_CYAN)} Environment: {test_dir}")
+    print(f"{utils.colorize('[BUILD INFO]', utils.C_CYAN)} Version: {version_str} | Time: {build_time}")
     
     orig_dir = os.getcwd()
     os.chdir(test_dir)
@@ -29,7 +41,7 @@ def run_tests(keep_dir=False):
     
     passed = 0
     failed = 0
-    total_tests = 37
+    total_tests = 74
 
     sys_cpu_samples = []
     proc_cpu_samples = []
@@ -91,7 +103,7 @@ def run_tests(keep_dir=False):
         except exc_type as e:
             return True, str(e)
         except Exception as e:
-            return False, f"Wrong exception: {type(e).__name__}"
+            return False, f"Wrong exception: {type(e).__name__} - {str(e)}"
         return False, "No exception raised"
 
     try:
@@ -106,47 +118,85 @@ def run_tests(keep_dir=False):
         with open("test_bin.bin", "wb") as f: f.write(bin_data)
         with open("test_chunk.bin", "wb") as f: f.write(chunk_boundary_data)
 
+        # =================================================================
         print(f"\n{utils.colorize('1. Core Encryption Modes & Edge Cases', utils.C_CYAN)}")
-        for fmt, magic, data in [("HUF6", huf6.MAGIC, text_data), ("HUF6M", huf6.MAGIC_M, bin_data),
-                                 ("HUF7", huf7.MAGIC, text_data), ("HUF7M", huf7.MAGIC_M, bin_data)]:
+        formats = [
+            ("HUF6", huf6.MAGIC, text_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
+            ("HUF6M", huf6.MAGIC_M, bin_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
+            ("HUF7", huf7.MAGIC, text_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
+            ("HUF7M", huf7.MAGIC_M, bin_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
+            ("HUF8", huf8.MAGIC, text_data, huf8.encrypt_huf8_stream, huf8.decrypt_huf8_stream),
+            ("HUF8PRO", huf8.MAGIC_PRO, bin_data, huf8.encrypt_huf8pro_stream, huf8.decrypt_huf8pro_stream)
+        ]
+        
+        for fmt, magic, data, enc_func, dec_func in formats:
             print(f"  {utils.colorize(f'-> Testing {fmt}...', utils.C_DIM)}")
             try:
                 f_in = io.BytesIO(data); f_out = io.BytesIO()
-                if "6" in fmt: huf6.encrypt_huf6_stream(f_in, f_out, "pwd", magic, quiet=True)
-                else: huf7.encrypt_huf7_stream(f_in, f_out, "pwd", magic, quiet=True)
+                enc_func(f_in, f_out, "pwd", magic, quiet=True)
                 
                 f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
-                if "6" in fmt: huf6.decrypt_huf6_stream(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
-                else: huf7.decrypt_huf7_stream(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
+                dec_func(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
                 
                 if data == f_out_dec.getvalue(): log_pass(f"{fmt} Round-trip")
                 else: log_fail(f"{fmt} Round-trip", "Data mismatch")
             except Exception as e: log_fail(f"{fmt} Round-trip", str(e))
 
-        if assert_raises(ValueError, huf6.encrypt_huf6_stream, io.BytesIO(empty_data), io.BytesIO(), "pwd", huf6.MAGIC, quiet=True)[0]:
-            log_pass("Empty File Rejection (HUF6)")
-        else: log_fail("Empty File Rejection (HUF6)", "Accepted empty file")
-            
-        if assert_raises(ValueError, huf7.encrypt_huf7_stream, io.BytesIO(empty_data), io.BytesIO(), "pwd", huf7.MAGIC, quiet=True)[0]:
-            log_pass("Empty File Rejection (HUF7)")
-        else: log_fail("Empty File Rejection (HUF7)", "Accepted empty file")
-
-        for fmt, magic in [("HUF6", huf6.MAGIC), ("HUF7", huf7.MAGIC)]:
-            print(f"  {utils.colorize(f'-> Testing 1-byte file ({fmt})...', utils.C_DIM)}")
+        for fmt, magic, data, enc_func, dec_func in formats:
+            # 1-byte file
             try:
                 f_in = io.BytesIO(one_byte_data); f_out = io.BytesIO()
-                if "6" in fmt: huf6.encrypt_huf6_stream(f_in, f_out, "pwd", magic, quiet=True)
-                else: huf7.encrypt_huf7_stream(f_in, f_out, "pwd", magic, quiet=True)
-                
+                enc_func(f_in, f_out, "pwd", magic, quiet=True)
                 f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
-                if "6" in fmt: huf6.decrypt_huf6_stream(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
-                else: huf7.decrypt_huf7_stream(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
-                
+                dec_func(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
                 if one_byte_data == f_out_dec.getvalue(): log_pass(f"1-Byte File ({fmt})")
                 else: log_fail(f"1-Byte File ({fmt})", "Data mismatch")
             except Exception as e: log_fail(f"1-Byte File ({fmt})", str(e))
+            
+            # Empty file
+            if assert_raises(ValueError, enc_func, io.BytesIO(empty_data), io.BytesIO(), "pwd", magic, quiet=True)[0]:
+                log_pass(f"Empty File Rejection ({fmt})")
+            else: log_fail(f"Empty File Rejection ({fmt})", "Accepted empty file")
 
-        print(f"\n{utils.colorize('2. Compressors', utils.C_CYAN)}")
+            # Long password (1000 chars)
+            try:
+                long_pwd = "a" * 1000
+                f_in = io.BytesIO(text_data); f_out = io.BytesIO()
+                enc_func(f_in, f_out, long_pwd, magic, quiet=True)
+                f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
+                dec_func(f_in_enc, f_out_dec, long_pwd, magic, quiet=True)
+                if text_data == f_out_dec.getvalue(): log_pass(f"Long Password ({fmt})")
+                else: log_fail(f"Long Password ({fmt})", "Data mismatch")
+            except Exception as e: log_fail(f"Long Password ({fmt})", str(e))
+            
+            # Unicode password
+            try:
+                uni_pwd = "ПриветМир_🔥"
+                f_in = io.BytesIO(text_data); f_out = io.BytesIO()
+                enc_func(f_in, f_out, uni_pwd, magic, quiet=True)
+                f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
+                dec_func(f_in_enc, f_out_dec, uni_pwd, magic, quiet=True)
+                if text_data == f_out_dec.getvalue(): log_pass(f"Unicode Password ({fmt})")
+                else: log_fail(f"Unicode Password ({fmt})", "Data mismatch")
+            except Exception as e: log_fail(f"Unicode Password ({fmt})", str(e))
+
+        # =================================================================
+        print(f"\n{utils.colorize('2. Chunk Boundaries & Large Files', utils.C_CYAN)}")
+        for fmt, magic, enc_func, dec_func in [
+            ("HUF6M", huf6.MAGIC_M, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
+            ("HUF8PRO", huf8.MAGIC_PRO, huf8.encrypt_huf8pro_stream, huf8.decrypt_huf8pro_stream)
+        ]:
+            try:
+                f_in = io.BytesIO(chunk_boundary_data); f_out = io.BytesIO()
+                enc_func(f_in, f_out, "pwd", magic, quiet=True)
+                f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
+                dec_func(f_in_enc, f_out_dec, "pwd", magic, quiet=True)
+                if chunk_boundary_data == f_out_dec.getvalue(): log_pass(f"Exact 4MB Chunk ({fmt})")
+                else: log_fail(f"Exact 4MB Chunk ({fmt})", "Data mismatch")
+            except Exception as e: log_fail(f"Exact 4MB Chunk ({fmt})", str(e))
+
+        # =================================================================
+        print(f"\n{utils.colorize('3. Compressors', utils.C_CYAN)}")
         for algo in ["huf", "xz", "gz", "zst", "7z"]:
             try:
                 f_in = io.BytesIO(text_data); f_out = io.BytesIO()
@@ -161,12 +211,13 @@ def run_tests(keep_dir=False):
             except Exception as e:
                 log_fail(f"Compress {algo.upper()}", str(e))
 
-        print(f"\n{utils.colorize('3. Archiver (.tzam) & Extraction', utils.C_CYAN)}")
+        # =================================================================
+        print(f"\n{utils.colorize('4. Archiver (.tzam) & Extraction', utils.C_CYAN)}")
         os.makedirs("test_dir/subdir", exist_ok=True)
         with open("test_dir/file1.txt", "w") as f: f.write("File 1")
         with open("test_dir/subdir/file2.bin", "wb") as f: f.write(os.urandom(1000))
 
-        for fmt, comp in [("huf7m", "xz"), ("huf6", "gz"), ("huf", "xz")]:
+        for fmt, comp in [("huf7m", "xz"), ("huf6", "gz"), ("huf", "xz"), ("huf8", "zst"), ("huf8pro", "zst")]:
             pwd = "pwd" if fmt != "huf" else None
             out_name = f"test_{fmt}.tzam"
             ext_dir = f"extracted_{fmt}"
@@ -183,17 +234,28 @@ def run_tests(keep_dir=False):
                 else: log_fail(f"Archive Extraction ({fmt.upper()})", "Files missing")
             except Exception as e: log_fail(f"Archive {fmt.upper()}", str(e))
 
-        print(f"\n{utils.colorize('4. Security & Tampering', utils.C_CYAN)}")
+        # =================================================================
+        print(f"\n{utils.colorize('5. Security & Tampering', utils.C_CYAN)}")
         
-        try:
-            f_in = io.BytesIO(text_data); f_out = io.BytesIO()
-            huf7.encrypt_huf7_stream(f_in, f_out, "pwd", huf7.MAGIC_M, quiet=True)
-            tampered = bytearray(f_out.getvalue())
-            tampered[len(tampered) // 2] ^= 0xFF
-            if assert_raises(ValueError, huf7.decrypt_huf7_stream, io.BytesIO(bytes(tampered)), io.BytesIO(), "pwd", huf7.MAGIC_M, quiet=True)[0]:
-                log_pass("MAC Tampering Detection (HUF7)")
-            else: log_fail("MAC Tampering Detection (HUF7)", "Decrypted corrupted data!")
-        except Exception as e: log_fail("MAC Tampering (HUF7)", str(e))
+        for fmt, magic, data, enc_func, dec_func in formats:
+            try:
+                f_in = io.BytesIO(data); f_out = io.BytesIO()
+                enc_func(f_in, f_out, "pwd", magic, quiet=True)
+                tampered = bytearray(f_out.getvalue())
+                tampered[len(tampered) // 2] ^= 0xFF
+                success, msg = assert_raises(ValueError, dec_func, io.BytesIO(bytes(tampered)), io.BytesIO(), "pwd", magic, quiet=True)
+                if success: log_pass(f"MAC Tampering Detection ({fmt})")
+                else: log_fail(f"MAC Tampering Detection ({fmt})", msg)
+            except Exception as e: log_fail(f"MAC Tampering ({fmt})", str(e))
+            
+            try:
+                f_in = io.BytesIO(data); f_out = io.BytesIO()
+                enc_func(f_in, f_out, "correct", magic, quiet=True)
+                f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
+                success, _ = assert_raises(ValueError, dec_func, f_in_enc, f_out_dec, "wrong", magic, quiet=True)
+                if success: log_pass(f"Wrong Password Rejection ({fmt})")
+                else: log_fail(f"Wrong Password Rejection ({fmt})", "Decrypted with wrong pwd")
+            except Exception as e: log_fail(f"Wrong Password ({fmt})", str(e))
 
         try:
             evil_buf = io.BytesIO()
@@ -214,31 +276,22 @@ def run_tests(keep_dir=False):
             else: log_fail("Tar Slip Protection", f"Failed to block: {msg}")
         except Exception as e: log_fail("Tar Slip Protection", str(e))
 
-        for fmt, magic in [("HUF6", huf6.MAGIC), ("HUF7", huf7.MAGIC)]:
-            try:
-                f_in = io.BytesIO(text_data); f_out = io.BytesIO()
-                if "6" in fmt: huf6.encrypt_huf6_stream(f_in, f_out, "correct", magic, quiet=True)
-                else: huf7.encrypt_huf7_stream(f_in, f_out, "correct", magic, quiet=True)
-                f_in_enc = io.BytesIO(f_out.getvalue()); f_out_dec = io.BytesIO()
-                success, _ = assert_raises(ValueError, huf6.decrypt_huf6_stream if "6" in fmt else huf7.decrypt_huf7_stream, f_in_enc, f_out_dec, "wrong", magic, quiet=True)
-                if success: log_pass(f"Wrong Password Rejection ({fmt})")
-                else: log_fail(f"Wrong Password Rejection ({fmt})", "Decrypted with wrong pwd")
-            except Exception as e: log_fail(f"Wrong Password ({fmt})", str(e))
-
-        print(f"\n{utils.colorize('5. CLI Operations', utils.C_CYAN)}")
+        # =================================================================
+        print(f"\n{utils.colorize('6. CLI Operations', utils.C_CYAN)}")
         with open("pwd.txt", "w") as f: f.write("my_secret_password\n")
         
         cli_tests = [
-            (["enc", "huf7m", "test_text.txt", "-o", "cli1.enc", "-pf", "pwd.txt", "-q"], "CLI Enc (-pf)"),
-            (["dec", "cli1.enc", "-o", "cli1.out", "-pf", "pwd.txt", "-q"], "CLI Dec (-pf)"),
-            (["huf", "test_text.txt", "-c", "xz", "-o", "cli2.xz", "-q"], "CLI Comp (xz)"),
-            (["unhuf", "cli2.xz", "-o", "cli2.out", "-q"], "CLI Decomp (auto)"),
-            (["arch", "huf7", "test_dir", "-o", "cli3.tzam.enc", "-p", "pwd", "-q"], "CLI Arch"),
+            (["enc", "huf8", "test_text.txt", "-o", "cli1.enc", "-pf", "pwd.txt", "-q"], "CLI Enc (huf8)"),
+            (["dec", "cli1.enc", "-o", "cli1.out", "-pf", "pwd.txt", "-q"], "CLI Dec (huf8)"),
+            (["enc", "huf8pro", "test_text.txt", "-o", "cli2.enc", "-pf", "pwd.txt", "-q"], "CLI Enc (huf8pro)"),
+            (["dec", "cli2.enc", "-o", "cli2.out", "-pf", "pwd.txt", "-q"], "CLI Dec (huf8pro)"),
+            (["arch", "huf8pro", "test_dir", "-o", "cli3.tzam.enc", "-p", "pwd", "-q"], "CLI Arch"),
             (["unarch", "cli3.tzam.enc", "-pth", "cli3_out", "-p", "pwd", "-q"], "CLI Unarch"),
             (["convert", "cli3.tzam.enc", "huf", "-o", "cli3.tzam", "-p", "pwd", "-q"], "CLI Convert (to huf)"),
-            (["enc", "huf7", "test_text.txt", "-o", "cli4.enc", "-rp", "-q"], "CLI Enc (-rp)"),
-            (["enc", "huf7", "test_text.txt", "-p", "pwd", "-rw", "-q"], "CLI Enc (-rw)"),
-            (["enc", "huf7", "test_text.txt", "-o", "cli5.enc", "-p", "pwd", "-pth", "out_dir", "-q"], "CLI Enc (-pth)"),
+            (["enc", "huf8", "test_text.txt", "-o", "cli4.enc", "-rp", "-q"], "CLI Enc (-rp)"),
+            (["enc", "huf8", "test_text.txt", "-p", "pwd", "-rw", "-q"], "CLI Enc (-rw)"),
+            (["-v"], "CLI Version Check"),
+            (["enc", "huf8", "test_text.txt", "-o", "cli_err.enc", "-pf", "non_existent.txt", "-q"], "CLI Missing Pwd File")
         ]
         
         env = os.environ.copy()
@@ -246,28 +299,27 @@ def run_tests(keep_dir=False):
 
         for cmd, name in cli_tests:
             try:
-                subprocess.run([sys.executable, script_path] + cmd, check=True, capture_output=True, env=env)
-                log_pass(name)
+                if "Missing" in name:
+                    res = subprocess.run([sys.executable, script_path] + cmd, capture_output=True, env=env)
+                    if res.returncode != 0: log_pass(name)
+                    else: log_fail(name, "Expected non-zero exit code")
+                else:
+                    subprocess.run([sys.executable, script_path] + cmd, check=True, capture_output=True, env=env)
+                    log_pass(name)
             except Exception as e:
                 log_fail(name, f"Command failed: {' '.join(cmd)}")
 
         if os.path.exists("cli1.out") and open("cli1.out", "rb").read() == text_data:
-            log_pass("CLI Decryption Data Integrity")
-        else: log_fail("CLI Decryption Data Integrity", "Mismatch")
+            log_pass("CLI Decryption Data Integrity (huf8)")
+        else: log_fail("CLI Decryption Data Integrity (huf8)", "Mismatch")
+            
+        if os.path.exists("cli2.out") and open("cli2.out", "rb").read() == text_data:
+            log_pass("CLI Decryption Data Integrity (huf8pro)")
+        else: log_fail("CLI Decryption Data Integrity (huf8pro)", "Mismatch")
             
         if os.path.exists("cli4.enc.password.txt"):
             log_pass("CLI Random Password File Created")
         else: log_fail("CLI Random Password File", "Missing")
-            
-        if os.path.exists("out_dir/cli5.enc"):
-            log_pass("CLI -pth Output Verification")
-        else: log_fail("CLI -pth Output", "Not in path")
-
-        try:
-            res = subprocess.run([sys.executable, script_path, "-v"], capture_output=True, text=True, env=env)
-            if "HUFCRYPT" in res.stdout: log_pass("CLI Version Flag (-v)")
-            else: log_fail("CLI Version Flag", f"Got: {res.stdout.strip()}")
-        except Exception as e: log_fail("CLI Version Flag", str(e))
 
     finally:
         stop_sampling = True

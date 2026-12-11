@@ -6,6 +6,7 @@ import shutil
 import huf
 import huf6
 import huf7
+import huf8
 import compressor
 import utils
 
@@ -25,7 +26,6 @@ def _safe_extract(tar, path="."):
 def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
     base_name = os.path.basename(src_path.rstrip("/"))
     
-    # 1. Подсчет размера файлов для TAR
     if not quiet:
         total_size = 0
         for dirpath, _, filenames in os.walk(src_path):
@@ -54,12 +54,10 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
             def flush(self): self.fileobj.flush()
             def __getattr__(self, attr): return getattr(self.fileobj, attr)
 
-        # 2. Упаковка в TAR
         with open(tmp_tar_path, "wb") as f_tar:
             with tarfile.open(fileobj=ProgressFileWrapper(f_tar, total_size), mode="w") as tar:
                 tar.add(src_path, arcname=base_name)
                 
-        # Точный размер TAR (с учетом заголовков)
         tar_size = os.path.getsize(tmp_tar_path)
         
         tmp_comp = tempfile.NamedTemporaryFile(delete=False)
@@ -67,7 +65,6 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
         tmp_comp.close()
         
         try:
-            # 3. Сжатие
             with open(tmp_tar_path, "rb") as f_in, open(tmp_comp_path, "wb") as f_comp:
                 class CompressProgressWrapper:
                     def __init__(self, fobj, total):
@@ -80,10 +77,10 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
                             self.current += len(data)
                             utils.progress("Compressing", self.current, self.total, quiet)
                         return data
+                    def __getattr__(self, attr): return getattr(self.fobj, attr)
                         
                 compressor.compress_stream(CompressProgressWrapper(f_in, tar_size), f_comp, comp, quiet)
                     
-            # 4. Шифрование/Хаффман
             with open(tmp_comp_path, "rb") as f_comp:
                 class EncryptProgressWrapper:
                     def __init__(self, fobj, total):
@@ -96,6 +93,7 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
                             self.current += len(data)
                             utils.progress("Encrypting", self.current, self.total, quiet)
                         return data
+                    def __getattr__(self, attr): return getattr(self.fobj, attr)
 
                 comp_size = os.path.getsize(tmp_comp_path)
                 f_wrapped = EncryptProgressWrapper(f_comp, comp_size)
@@ -105,6 +103,8 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
                 elif fmt == "huf6m": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC_M, quiet)
                 elif fmt == "huf7": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC, quiet)
                 elif fmt == "huf7m": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC_M, quiet)
+                elif fmt == "huf8": huf8.encrypt_huf8_stream(f_wrapped, out_fileobj, password, huf8.MAGIC, quiet)
+                elif fmt == "huf8pro": huf8.encrypt_huf8pro_stream(f_wrapped, out_fileobj, password, huf8.MAGIC_PRO, quiet)
                 else: raise ValueError(f"Unknown format: {fmt}")
         finally:
             if os.path.exists(tmp_comp_path): os.unlink(tmp_comp_path)
@@ -133,8 +133,7 @@ def extract_tzam(in_fileobj, out_dir, password, quiet=False):
                 self.current += len(data)
                 utils.progress("Decrypting", self.current, self.total, quiet)
             return data
-        def seek(self, *args):
-            return self.fobj.seek(*args)
+        def __getattr__(self, attr): return getattr(self.fobj, attr)
             
     f_wrapped = DecryptProgressWrapper(in_fileobj, total_size)
     
@@ -146,6 +145,16 @@ def extract_tzam(in_fileobj, out_dir, password, quiet=False):
         if start_bytes.startswith(b"HUFS"):
             with open(tmp_comp_path, "wb") as f_out:
                 huf.decompress_stream(f_wrapped, f_out, quiet)
+            with open(tmp_comp_path, "rb") as f_in:
+                sniff = f_in.read(6)
+            algo = compressor.sniff_compression(sniff)
+        elif start_bytes[0:4] in (huf8.MAGIC, huf8.MAGIC_PRO):
+            magic = start_bytes[0:4]
+            with open(tmp_comp_path, "wb") as f_out:
+                if magic == huf8.MAGIC_PRO:
+                    huf8.decrypt_huf8pro_stream(f_wrapped, f_out, password, magic, quiet)
+                else:
+                    huf8.decrypt_huf8_stream(f_wrapped, f_out, password, magic, quiet)
             with open(tmp_comp_path, "rb") as f_in:
                 sniff = f_in.read(6)
             algo = compressor.sniff_compression(sniff)
@@ -181,6 +190,7 @@ def extract_tzam(in_fileobj, out_dir, password, quiet=False):
                             self.current += len(data)
                             utils.progress("Decompressing", self.current, self.total, quiet)
                         return data
+                    def __getattr__(self, attr): return getattr(self.fobj, attr)
                 compressor.decompress_stream(DecompressProgressWrapper(f_comp, comp_size), f_tar, algo, quiet)
         else:
             tmp_tar_path = tmp_comp_path

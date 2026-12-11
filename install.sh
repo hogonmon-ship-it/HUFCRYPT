@@ -10,13 +10,22 @@ SRC_DIR="${1:-.}"
 LOCAL_BIN="$HOME/.local/bin"
 SYSTEM_BIN="/usr/local/bin"
 
-FILES=("hufcrypt.py" "utils.py" "huf.py" "huf6.py" "huf7.py" "compressor.py" "arch.py" "tester.py")
+FILES=("hufcrypt.py" "utils.py" "huf.py" "huf6.py" "huf7.py" "huf8.py" "compressor.py" "arch.py" "tester.py")
 
 echo -e "${CYAN}=== HUFCRYPT Installer ===${NC}"
 
 if [ ! -f "$SRC_DIR/hufcrypt.py" ]; then
     echo -e "${RED}[!] Error: hufcrypt.py not found in '$SRC_DIR'${NC}"
     exit 1
+fi
+
+# Проверка и установка зависимостей
+echo -e "${YELLOW}[*] Checking Python dependencies...${NC}"
+if ! python3 -c "import argon2, cryptography, zstandard" &> /dev/null; then
+    echo -e "${YELLOW}[!] Installing missing pip packages...${NC}"
+    pip install argon2-cffi cryptography zstandard --break-system-packages 2>/dev/null || \
+    pip install argon2-cffi cryptography zstandard 2>/dev/null || \
+    echo -e "${RED}[!] Failed to install dependencies. Please install them manually.${NC}"
 fi
 
 echo -e "${YELLOW}[*] Removing old versions...${NC}"
@@ -48,8 +57,7 @@ hash -r
 echo -e "${YELLOW}[*] Verifying installation...${NC}"
 if command -v hufcrypt >/dev/null 2>&1; then
     echo -e "${GREEN}[+] Installation successful!${NC}"
-    # Убрал $() и сделал прямой вывод
-    hufcrypt -ver
+    hufcrypt -v
 else
     echo -e "${RED}[!] Something went wrong. 'hufcrypt' command not found.${NC}"
     exit 1
