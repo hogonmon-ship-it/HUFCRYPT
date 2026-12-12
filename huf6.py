@@ -1,10 +1,17 @@
 import hashlib
+import hmac
 import struct
 import os
-from utils import progress, SALT_LEN, TAG_LEN
+from utils import progress, get_stream_size, SALT_LEN, TAG_LEN
 
-MAGIC = b"HUF6"
-MAGIC_M = b"H6M_"
+# v2 hardened formats (encrypted Huffman tree via tree_key + full-entropy permutation)
+MAGIC = b"H6V2"
+MAGIC_M = b"H6M2"
+# Legacy formats preserved as huf6o / huf6mo
+MAGIC_OLD = b"HUF6"
+MAGIC_M_OLD = b"H6M_"
+ALL_MAGICS = (MAGIC, MAGIC_M, MAGIC_OLD, MAGIC_M_OLD)
+V2_MAGICS = (MAGIC, MAGIC_M)
 CHUNK_SIZE = 4 * 1024 * 1024
 
 def build_tree(data):
@@ -66,29 +73,42 @@ def bits_to_tree(bits, pos=0):
         else:
             raise ValueError("Invalid Huffman tree")
 
-def bits_from_bytes(data): return "".join(f"{b:08b}" for b in data)
+def bits_from_bytes(data):
+    if not data:
+        return ""
+    return f"{int.from_bytes(data, 'big'):0{len(data) * 8}b}"
 
 def bytes_from_bits(bits):
-    if not bits: return b""
-    out = bytearray()
-    for i in range(0, len(bits), 8):
-        chunk = bits[i:i + 8]
-        out.append(int(chunk + "0" * (8 - len(chunk)), 2))
-    return bytes(out)
+    if not bits:
+        return b""
+    pad = (8 - len(bits) % 8) % 8
+    if pad:
+        bits = bits + "0" * pad
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
 
-def xor_bits(a, b): return "".join("1" if x != y else "0" for x, y in zip(a, b))
+def xor_bits(a, b):
+    return f"{(int(a, 2) ^ int(b, 2)):0{len(a)}b}"
 
 def derive_keys(password, salt):
     master = hashlib.pbkdf2_hmac("sha512", password.encode(), salt, 600_000, dklen=96)
     return master[:32], master[32:64], master[64:96]
 
-def make_permutation(key):
+def make_permutation(key, v2=False):
     perm = list(range(256))
-    entropy = hashlib.blake2b(key + b"perm", digest_size=64).digest() * 8
+    if v2:
+        entropy = hashlib.shake_256(key + b"perm-v2").digest(512)
+    else:
+        entropy = hashlib.blake2b(key + b"perm", digest_size=64).digest() * 8
     for i in range(255, 0, -1):
         j = int.from_bytes(entropy[i * 2:i * 2 + 2], "big") % (i + 1)
         perm[i], perm[j] = perm[j], perm[i]
     return perm
+
+def _xor_tree_bytes(tree_bytes, tree_key, chunk_idx):
+    if not tree_bytes:
+        return b""
+    mask = hashlib.shake_256(tree_key + b"HUF6-TREE" + chunk_idx.to_bytes(8, "big")).digest(len(tree_bytes))
+    return (int.from_bytes(tree_bytes, "big") ^ int.from_bytes(mask, "big")).to_bytes(len(tree_bytes), "big")
 
 def inverse_permutation(perm):
     inv = [0] * 256
@@ -99,19 +119,18 @@ def round_key(key, counter):
     return bits_from_bytes(hashlib.blake2b(key + counter.to_bytes(8, "big"), digest_size=32).digest())
 
 def mac_equal(a, b):
-    if len(a) != len(b): return False
-    d = 0
-    for x, y in zip(a, b): d |= x ^ y
-    return d == 0
+    return hmac.compare_digest(a, b)
 
 def encrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
+    is_v2 = magic_bytes in V2_MAGICS
+    total_size = get_stream_size(in_fileobj)
     first_chunk = in_fileobj.read(CHUNK_SIZE)
     if not first_chunk:
         raise ValueError("Empty input")
 
     salt = os.urandom(SALT_LEN)
     data_key, tree_key, mac_key = derive_keys(password, salt)
-    perm = make_permutation(data_key)
+    perm = make_permutation(data_key, v2=is_v2)
 
     out_fileobj.write(salt + magic_bytes)
     mac_ctx = hashlib.blake2b(key=mac_key, digest_size=32)
@@ -119,6 +138,8 @@ def encrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
 
     prev_block = round_key(data_key, 0)
     block_counter = 1
+    chunk_idx = 0
+    processed = 0
 
     chunk = first_chunk
     while chunk:
@@ -145,8 +166,9 @@ def encrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         cipher_bytes = bytes_from_bits("".join(cipher_bits))
 
         tree_bits = tree_to_bits(tree)
-        tree_padded = tree_bits + "0" * ((8 - len(tree_bits) % 8) % 8)
-        tree_bytes = bytes_from_bits(tree_padded)
+        tree_bytes = bytes_from_bits(tree_bits)
+        if is_v2:
+            tree_bytes = _xor_tree_bytes(tree_bytes, tree_key, chunk_idx)
 
         header = struct.pack(">IIIII", len(chunk), len(tree_bits), len(noisy), len(tree_bytes), len(cipher_bytes))
         out_fileobj.write(header)
@@ -158,13 +180,18 @@ def encrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         mac_ctx.update(tree_bytes)
         mac_ctx.update(cipher_bytes)
 
+        chunk_idx += 1
+        processed += len(chunk)
+        if total_size > 0:
+            progress("Encrypting", processed, total_size, quiet)
+
         chunk = in_fileobj.read(CHUNK_SIZE)
 
     terminator = struct.pack(">I", 0)
     out_fileobj.write(terminator)
     mac_ctx.update(terminator)
     out_fileobj.write(mac_ctx.digest())
-    if not quiet: progress("Encrypted", 100, 100, quiet)
+    progress("Encrypted", 100, 100, quiet)
 
 def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
     salt = in_fileobj.read(SALT_LEN)
@@ -186,8 +213,9 @@ def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         raise ValueError("Truncated file")
     in_fileobj.seek(cur)
 
+    is_v2 = magic_bytes in V2_MAGICS
     data_key, tree_key, mac_key = derive_keys(password, salt)
-    inv_perm = inverse_permutation(make_permutation(data_key))
+    inv_perm = inverse_permutation(make_permutation(data_key, v2=is_v2))
 
     mac_ctx_new = hashlib.blake2b(key=mac_key, digest_size=32)
     mac_ctx_legacy = hashlib.blake2b(key=mac_key, digest_size=32)
@@ -262,7 +290,7 @@ def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         raise ValueError("Invalid file structure (trailing data)")
 
     new_ok = mac_equal(mac_ctx_new.digest(), expected_mac)
-    legacy_ok = mac_equal(mac_ctx_legacy.digest(), expected_mac)
+    legacy_ok = (not is_v2) and mac_equal(mac_ctx_legacy.digest(), expected_mac)
     if not (new_ok or legacy_ok):
         raise ValueError("Authentication failed")
 
@@ -270,6 +298,7 @@ def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
     in_fileobj.seek(SALT_LEN + 4)
     prev_block = round_key(data_key, 0)
     block_counter = 1
+    chunk_idx = 0
     while True:
         header = in_fileobj.read(4)
         if len(header) != 4:
@@ -285,6 +314,10 @@ def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         cipher_bytes = in_fileobj.read(cipher_len)
         if len(tree_bytes) != tree_bytes_len or len(cipher_bytes) != cipher_len:
             raise ValueError("Truncated file")
+
+        if is_v2:
+            tree_bytes = _xor_tree_bytes(tree_bytes, tree_key, chunk_idx)
+        chunk_idx += 1
 
         tree_bits = bits_from_bytes(tree_bytes)[:tree_len]
         try:
@@ -333,6 +366,7 @@ def decrypt_huf6_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
         if len(out) != chunk_size:
             raise ValueError("Invalid decrypted payload length")
         out_fileobj.write(out)
+        progress("Decrypting", in_fileobj.tell(), end, quiet)
         
     # MAC was already verified in pass 1 (supports new+legacy formats).
-    if not quiet: progress("Decrypted", 100, 100, quiet)
+    progress("Decrypted", 100, 100, quiet)

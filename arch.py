@@ -162,19 +162,28 @@ def _secure_tmp_path(prefix):
 
 
 def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
-    base_name = os.path.basename(src_path.rstrip("/"))
+    abs_src = os.path.abspath(src_path)
+    base_name = os.path.basename(abs_src) or "archive"
 
-    if not quiet:
+    if not quiet or utils.TUI_MODE:
         total_size = 0
-        for dirpath, _, filenames in os.walk(src_path):
-            for f in filenames:
-                fp = os.path.join(dirpath, f)
-                try:
-                    st = os.lstat(fp)
-                except OSError:
-                    continue
-                if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
-                    total_size += st.st_size
+        if os.path.isfile(abs_src) and not os.path.islink(abs_src):
+            try:
+                total_size = os.lstat(abs_src).st_size
+            except OSError:
+                total_size = 1
+        else:
+            for dirpath, _, filenames in os.walk(abs_src):
+                for f in filenames:
+                    fp = os.path.join(dirpath, f)
+                    try:
+                        st = os.lstat(fp)
+                    except OSError:
+                        continue
+                    if not stat.S_ISLNK(st.st_mode) and stat.S_ISREG(st.st_mode):
+                        total_size += st.st_size
+        if total_size <= 0:
+            total_size = 1
     else:
         total_size = 1
 
@@ -250,8 +259,12 @@ def create_tzam(src_path, out_fileobj, password, fmt, comp, quiet=False):
                 if fmt == "huf": huf.compress_stream(f_wrapped, out_fileobj, quiet)
                 elif fmt == "huf6": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC, quiet)
                 elif fmt == "huf6m": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC_M, quiet)
+                elif fmt == "huf6o": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC_OLD, quiet)
+                elif fmt == "huf6mo": huf6.encrypt_huf6_stream(f_wrapped, out_fileobj, password, huf6.MAGIC_M_OLD, quiet)
                 elif fmt == "huf7": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC, quiet)
                 elif fmt == "huf7m": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC_M, quiet)
+                elif fmt == "huf7o": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC_OLD, quiet)
+                elif fmt == "huf7mo": huf7.encrypt_huf7_stream(f_wrapped, out_fileobj, password, huf7.MAGIC_M_OLD, quiet)
                 elif fmt == "huf8": huf8.encrypt_huf8_stream(f_wrapped, out_fileobj, password, huf8.MAGIC, quiet)
                 elif fmt == "huf8pro": huf8.encrypt_huf8pro_stream(f_wrapped, out_fileobj, password, huf8.MAGIC_PRO, quiet)
                 else: raise ValueError(f"Unknown format: {fmt}")
@@ -305,14 +318,14 @@ def extract_tzam(in_fileobj, out_dir, password, quiet=False):
             with open(tmp_comp_path, "rb") as f_in:
                 sniff = f_in.read(6)
             algo = compressor.sniff_compression(sniff)
-        elif start_bytes[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
+        elif start_bytes[16:20] in huf7.ALL_MAGICS:
             magic = start_bytes[16:20]
             with open(tmp_comp_path, "wb") as f_out:
                 huf7.decrypt_huf7_stream(f_wrapped, f_out, password, magic, quiet)
             with open(tmp_comp_path, "rb") as f_in:
                 sniff = f_in.read(6)
             algo = compressor.sniff_compression(sniff)
-        elif start_bytes[16:20] in (huf6.MAGIC, huf6.MAGIC_M):
+        elif start_bytes[16:20] in huf6.ALL_MAGICS:
             magic = start_bytes[16:20]
             with open(tmp_comp_path, "wb") as f_out:
                 huf6.decrypt_huf6_stream(f_wrapped, f_out, password, magic, quiet)

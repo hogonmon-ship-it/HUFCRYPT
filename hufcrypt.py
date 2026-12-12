@@ -19,12 +19,12 @@ import arch
 import compressor
 import tester
 
-VERSION = "v0.2.4"
-BUILD = "146"
+VERSION = "v0.2.5"
+BUILD = "151"
 DISPLAY_VERSION = f"{VERSION} (BUILD {BUILD})"
 
-ENCRYPTED_FORMATS = ["huf6", "huf6m", "huf7", "huf7m", "huf8", "huf8pro"]
-ALL_FORMATS = ["huf", "huf6", "huf6m", "huf7", "huf7m", "huf8", "huf8pro"]
+ENCRYPTED_FORMATS = ["huf6", "huf6m", "huf6o", "huf6mo", "huf7", "huf7m", "huf7o", "huf7mo", "huf8", "huf8pro"]
+ALL_FORMATS = ["huf"] + ENCRYPTED_FORMATS
 
 def extract_password_from_file(filepath):
     if not os.path.exists(filepath):
@@ -103,11 +103,14 @@ def _resolve_password(args, is_encrypt=False):
 def read_password(args): return _resolve_password(args, is_encrypt=False)[0]
 def get_enc_password(args): return _resolve_password(args, is_encrypt=True)
 
-def check_input(path):
-    if not os.path.exists(path): raise ValueError(f"File not found: {path}")
+def check_input(path, require_file=False):
+    if not os.path.exists(path):
+        raise ValueError(f"File not found: {path}")
+    if require_file and os.path.isdir(path):
+        raise ValueError(f"Input is a directory (use 'arch' for directories): {path}")
 
 def cmd_huf(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
     out = args.output or (args.input + ".huf")
     ext_map = {"huf": ".huf", "xz": ".xz", "gz": ".gz", "zst": ".zst", "7z": ".7z"}
     if not args.output: out = args.input + ext_map[args.comp]
@@ -134,7 +137,7 @@ def cmd_huf(args):
     return 0
 
 def cmd_unhuf(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
     out = args.output
     if not out:
         for ext in [".huf", ".xz", ".gz", ".zst", ".7z"]:
@@ -151,7 +154,7 @@ def cmd_unhuf(args):
         sniff = f_in.read(6)
     algo = compressor.sniff_compression(sniff)
     if not algo:
-        raise SystemExit("[-] Unknown compression format")
+        raise ValueError("Unknown compression format")
 
     fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".hufcrypt_unhuf_")
     os.close(fd)
@@ -172,7 +175,7 @@ def cmd_unhuf(args):
     return 0
 
 def cmd_encrypt(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
     
     if getattr(args, 'replace', False) and getattr(args, 'path', None):
         utils.print_warning("--replace is set, ignoring --path")
@@ -206,8 +209,12 @@ def cmd_encrypt(args):
             with open(args.input, "rb") as f_in, open(tmp_path, "wb") as f_out:
                 if args.format == "huf6": huf6.encrypt_huf6_stream(f_in, f_out, password, huf6.MAGIC, args.quiet)
                 elif args.format == "huf6m": huf6.encrypt_huf6_stream(f_in, f_out, password, huf6.MAGIC_M, args.quiet)
+                elif args.format == "huf6o": huf6.encrypt_huf6_stream(f_in, f_out, password, huf6.MAGIC_OLD, args.quiet)
+                elif args.format == "huf6mo": huf6.encrypt_huf6_stream(f_in, f_out, password, huf6.MAGIC_M_OLD, args.quiet)
                 elif args.format == "huf7": huf7.encrypt_huf7_stream(f_in, f_out, password, huf7.MAGIC, args.quiet)
                 elif args.format == "huf7m": huf7.encrypt_huf7_stream(f_in, f_out, password, huf7.MAGIC_M, args.quiet)
+                elif args.format == "huf7o": huf7.encrypt_huf7_stream(f_in, f_out, password, huf7.MAGIC_OLD, args.quiet)
+                elif args.format == "huf7mo": huf7.encrypt_huf7_stream(f_in, f_out, password, huf7.MAGIC_M_OLD, args.quiet)
                 elif args.format == "huf8": huf8.encrypt_huf8_stream(f_in, f_out, password, huf8.MAGIC, args.quiet)
                 elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_in, f_out, password, huf8.MAGIC_PRO, args.quiet)
                 else: raise ValueError("Unknown format")
@@ -239,12 +246,14 @@ def cmd_encrypt(args):
         utils.print_error(str(e))
         return 2
 
+    if is_gen and not args.quiet:
+        utils.print_warning(f"Generated password saved to: {pwd_path}")
     if not args.quiet:
-        utils.print_success(f"Encryption Finished ({args.format.upper()})")
+        utils.print_success(f"Encryption Finished ({args.format.upper()}) -> {out}")
     return 0
 
 def cmd_decrypt(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
     
     if getattr(args, 'replace', False) and getattr(args, 'path', None):
         utils.print_warning("--replace is set, ignoring --path")
@@ -269,14 +278,14 @@ def cmd_decrypt(args):
         if header[0:4] in (huf8.MAGIC, huf8.MAGIC_PRO):
             magic = header[0:4]
             fmt = "huf8"
-        elif header[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
+        elif header[16:20] in huf7.ALL_MAGICS:
             magic = header[16:20]
             fmt = "huf7"
-        elif header[16:20] in (huf6.MAGIC, huf6.MAGIC_M):
+        elif header[16:20] in huf6.ALL_MAGICS:
             magic = header[16:20]
             fmt = "huf6"
         else:
-            raise SystemExit("[-] Unknown format or corrupted file")
+            raise ValueError("Unknown format or corrupted file")
 
         fd, tmp_path = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(out)) or ".", prefix=".hufcrypt_dec_")
         os.close(fd)
@@ -359,12 +368,14 @@ def cmd_arch(args):
         utils.print_error(str(e))
         return 2
 
+    if is_gen and not args.quiet:
+        utils.print_warning(f"Generated password saved to: {pwd_path}")
     if not args.quiet:
         utils.print_success(f"Archive Created -> {out}")
     return 0
 
 def cmd_unarch(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
     with open(args.input, "rb") as f:
         header = f.read(24)
 
@@ -373,10 +384,10 @@ def cmd_unarch(args):
     is_tzam = (
         header.startswith(b"HUFS")
         or header[:4] in (huf8.MAGIC, huf8.MAGIC_PRO)
-        or header[16:20] in (huf7.MAGIC, huf7.MAGIC_M, huf6.MAGIC, huf6.MAGIC_M)
+        or header[16:20] in (huf7.ALL_MAGICS + huf6.ALL_MAGICS)
     )
     if not is_tzam:
-        raise SystemExit("[-] Not a TZAM archive (unknown format)")
+        raise ValueError("Not a TZAM archive (unknown format)")
 
     password = None if header.startswith(b"HUFS") else read_password(args)
     
@@ -399,7 +410,7 @@ def cmd_unarch(args):
     return 0
 
 def cmd_convert(args):
-    check_input(args.input)
+    check_input(args.input, require_file=True)
 
     with open(args.input, "rb") as f_in:
         header = f_in.read(24)
@@ -408,7 +419,7 @@ def cmd_convert(args):
     is_tzam = (
         header.startswith(b"HUFS")
         or header[:4] in (huf8.MAGIC, huf8.MAGIC_PRO)
-        or header[16:20] in (huf7.MAGIC, huf7.MAGIC_M, huf6.MAGIC, huf6.MAGIC_M)
+        or header[16:20] in (huf7.ALL_MAGICS + huf6.ALL_MAGICS)
     )
     if not is_tzam:
         raise ValueError("Not a TZAM archive (unknown format)")
@@ -416,12 +427,22 @@ def cmd_convert(args):
     src_encrypted = not header.startswith(b"HUFS")
     dst_encrypted = args.format in ENCRYPTED_FORMATS
     is_gen = False
-    if src_encrypted or dst_encrypted:
-        # If source is encrypted, read password. If only destination is encrypted,
-        # also need a password to encrypt the new archive.
-        password, is_gen = _resolve_password(args, is_encrypt=(not src_encrypted and dst_encrypted))
+    if src_encrypted and dst_encrypted:
+        password, _ = _resolve_password(args, is_encrypt=False)
+        if getattr(args, "random_password", False):
+            dst_password = utils.generate_password()
+            is_gen = True
+        else:
+            dst_password = password
+    elif src_encrypted:
+        password, _ = _resolve_password(args, is_encrypt=False)
+        dst_password = None
+    elif dst_encrypted:
+        password = None
+        dst_password, is_gen = _resolve_password(args, is_encrypt=True)
     else:
         password = None
+        dst_password = None
 
     out = args.output
     if not out:
@@ -468,10 +489,10 @@ def cmd_convert(args):
                             huf8.decrypt_huf8pro_stream(f_in, tmp_comp, password, magic, args.quiet)
                         else:
                             huf8.decrypt_huf8_stream(f_in, tmp_comp, password, magic, args.quiet)
-                    elif header[16:20] in (huf7.MAGIC, huf7.MAGIC_M):
+                    elif header[16:20] in huf7.ALL_MAGICS:
                         magic = header[16:20]
                         huf7.decrypt_huf7_stream(f_in, tmp_comp, password, magic, args.quiet)
-                    elif header[16:20] in (huf6.MAGIC, huf6.MAGIC_M):
+                    elif header[16:20] in huf6.ALL_MAGICS:
                         magic = header[16:20]
                         huf6.decrypt_huf6_stream(f_in, tmp_comp, password, magic, args.quiet)
                     else:
@@ -515,17 +536,21 @@ def cmd_convert(args):
                 with utils.monitor():
                     with open(tmp_recomp_path, "rb") as f_payload, open(tmp_out_path, "wb") as f_out:
                         if args.format == "huf": huf.compress_stream(f_payload, f_out, args.quiet)
-                        elif args.format == "huf6": huf6.encrypt_huf6_stream(f_payload, f_out, password, huf6.MAGIC, args.quiet)
-                        elif args.format == "huf6m": huf6.encrypt_huf6_stream(f_payload, f_out, password, huf6.MAGIC_M, args.quiet)
-                        elif args.format == "huf7": huf7.encrypt_huf7_stream(f_payload, f_out, password, huf7.MAGIC, args.quiet)
-                        elif args.format == "huf7m": huf7.encrypt_huf7_stream(f_payload, f_out, password, huf7.MAGIC_M, args.quiet)
-                        elif args.format == "huf8": huf8.encrypt_huf8_stream(f_payload, f_out, password, huf8.MAGIC, args.quiet)
-                        elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_payload, f_out, password, huf8.MAGIC_PRO, args.quiet)
+                        elif args.format == "huf6": huf6.encrypt_huf6_stream(f_payload, f_out, dst_password, huf6.MAGIC, args.quiet)
+                        elif args.format == "huf6m": huf6.encrypt_huf6_stream(f_payload, f_out, dst_password, huf6.MAGIC_M, args.quiet)
+                        elif args.format == "huf6o": huf6.encrypt_huf6_stream(f_payload, f_out, dst_password, huf6.MAGIC_OLD, args.quiet)
+                        elif args.format == "huf6mo": huf6.encrypt_huf6_stream(f_payload, f_out, dst_password, huf6.MAGIC_M_OLD, args.quiet)
+                        elif args.format == "huf7": huf7.encrypt_huf7_stream(f_payload, f_out, dst_password, huf7.MAGIC, args.quiet)
+                        elif args.format == "huf7m": huf7.encrypt_huf7_stream(f_payload, f_out, dst_password, huf7.MAGIC_M, args.quiet)
+                        elif args.format == "huf7o": huf7.encrypt_huf7_stream(f_payload, f_out, dst_password, huf7.MAGIC_OLD, args.quiet)
+                        elif args.format == "huf7mo": huf7.encrypt_huf7_stream(f_payload, f_out, dst_password, huf7.MAGIC_M_OLD, args.quiet)
+                        elif args.format == "huf8": huf8.encrypt_huf8_stream(f_payload, f_out, dst_password, huf8.MAGIC, args.quiet)
+                        elif args.format == "huf8pro": huf8.encrypt_huf8pro_stream(f_payload, f_out, dst_password, huf8.MAGIC_PRO, args.quiet)
                         else:
                             raise ValueError("Unknown format")
 
                 if is_gen and dst_encrypted:
-                    utils.atomic_write(pwd_path, (password + "\n").encode("utf-8"), 0o600)
+                    utils.atomic_write(pwd_path, (dst_password + "\n").encode("utf-8"), 0o600)
                     pwd_written = True
 
                 os.chmod(tmp_out_path, 0o600)
@@ -569,6 +594,10 @@ def cmd_tests(args):
     success = tester.run_tests(keep_dir=keep)
     return 0 if success else 1
 
+def cmd_tui(args):
+    import tui
+    return tui.run_tui(app_mod=sys.modules[__name__])
+
 def build_parser():
     class CustomHelpFormatter(argparse.RawDescriptionHelpFormatter): pass
     banner = f"\n{utils.colorize('HUFCRYPT', utils.C_CYAN)} - All-in-one Crypto & Archiver\nVersion: {utils.colorize(DISPLAY_VERSION, utils.C_YELLOW)}\n"
@@ -576,8 +605,12 @@ def build_parser():
     
     parser.add_argument("-v", "--version", action="version", version=f"HUFCRYPT {DISPLAY_VERSION}")
     parser.add_argument("--tests", action="store_true", help="run built-in test suite")
+    parser.add_argument("--tui", action="store_true", help="launch interactive TUI")
     
     sub = parser.add_subparsers(dest="command")
+
+    p_tui = sub.add_parser("tui", help="launch interactive TUI")
+    p_tui.set_defaults(func=cmd_tui)
 
     p = sub.add_parser("huf", help="compress file (no encryption)")
     p.add_argument("input")
@@ -619,6 +652,7 @@ def build_parser():
     p.add_argument("-o", "--output")
     p.add_argument("-p", "--password")
     p.add_argument("-pf", "--password-file")
+    p.add_argument("-rp", "--random-password", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
     p.set_defaults(func=cmd_convert)
 
@@ -654,6 +688,8 @@ def main():
     parser = build_parser()
     
     if len(sys.argv) == 1:
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            return cmd_tui(argparse.Namespace())
         parser.print_help()
         return 0
         
@@ -661,6 +697,9 @@ def main():
     
     if getattr(args, 'tests', False):
         return cmd_tests(args)
+
+    if getattr(args, 'tui', False):
+        return cmd_tui(args)
         
     if not hasattr(args, 'func'):
         parser.print_help()

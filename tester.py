@@ -37,7 +37,12 @@ def run_tests(keep_dir=False):
     
     script_path = os.path.join(orig_dir, "hufcrypt.py")
     if not os.path.exists(script_path):
-        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hufcrypt.py")
+        mod_dir = os.path.dirname(os.path.abspath(__file__))
+        for cand in ("hufcrypt.py", "hufcrypt"):
+            p = os.path.join(mod_dir, cand)
+            if os.path.exists(p):
+                script_path = p
+                break
     
     passed = 0
     failed = 0
@@ -125,8 +130,12 @@ def run_tests(keep_dir=False):
         formats = [
             ("HUF6", huf6.MAGIC, text_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
             ("HUF6M", huf6.MAGIC_M, bin_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
+            ("HUF6O", huf6.MAGIC_OLD, text_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
+            ("HUF6MO", huf6.MAGIC_M_OLD, text_data, huf6.encrypt_huf6_stream, huf6.decrypt_huf6_stream),
             ("HUF7", huf7.MAGIC, text_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
             ("HUF7M", huf7.MAGIC_M, bin_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
+            ("HUF7O", huf7.MAGIC_OLD, text_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
+            ("HUF7MO", huf7.MAGIC_M_OLD, text_data, huf7.encrypt_huf7_stream, huf7.decrypt_huf7_stream),
             ("HUF8", huf8.MAGIC, text_data, huf8.encrypt_huf8_stream, huf8.decrypt_huf8_stream),
             ("HUF8PRO", huf8.MAGIC_PRO, bin_data, huf8.encrypt_huf8pro_stream, huf8.decrypt_huf8pro_stream)
         ]
@@ -472,8 +481,8 @@ def run_tests(keep_dir=False):
                 out_fileobj.write(mac.digest())
 
             src = b"legacy-compat" * 200
-            enc = io.BytesIO(); legacy_encrypt_huf6(io.BytesIO(src), enc, "pw", huf6.MAGIC)
-            dec = io.BytesIO(); huf6.decrypt_huf6_stream(io.BytesIO(enc.getvalue()), dec, "pw", huf6.MAGIC, True)
+            enc = io.BytesIO(); legacy_encrypt_huf6(io.BytesIO(src), enc, "pw", huf6.MAGIC_OLD)
+            dec = io.BytesIO(); huf6.decrypt_huf6_stream(io.BytesIO(enc.getvalue()), dec, "pw", huf6.MAGIC_OLD, True)
             log_pass("HUF6 Legacy Format Decrypt") if dec.getvalue() == src else log_fail("HUF6 Legacy Format Decrypt", "Mismatch")
         except Exception as e:
             log_fail("HUF6 Legacy Format Decrypt", str(e))
@@ -589,8 +598,8 @@ def run_tests(keep_dir=False):
         # In-place convert with generated password must be refused (safety)
         try:
             # prepare source archive
-            subprocess.run([sys.executable, script_path, "arch", "huf8", "test_dir", "-o", "conv_inplace.tzam.enc", "-p", "pwd", "-q"], check=True, capture_output=True, env=env)
-            res = subprocess.run([sys.executable, script_path, "convert", "conv_inplace.tzam.enc", "huf8", "-rp", "-q"], capture_output=True, env=env)
+            subprocess.run([sys.executable, script_path, "arch", "huf8", "test_dir", "-o", "conv_inplace.tzam.enc", "-p", "pwd", "-q"], check=True, capture_output=True, stdin=subprocess.DEVNULL, env=env)
+            res = subprocess.run([sys.executable, script_path, "convert", "conv_inplace.tzam.enc", "huf8", "-p", "pwd", "-rp", "-q"], capture_output=True, stdin=subprocess.DEVNULL, env=env)
             if res.returncode != 0:
                 log_pass("CLI Convert Refuses In-Place Random Password")
             else:
@@ -601,7 +610,7 @@ def run_tests(keep_dir=False):
         # Non-TZAM input to convert should fail clearly
         try:
             with open("not_archive.bin", "wb") as f: f.write(b"NOT_A_TZAM")
-            res = subprocess.run([sys.executable, script_path, "convert", "not_archive.bin", "huf", "-q"], capture_output=True, env=env)
+            res = subprocess.run([sys.executable, script_path, "convert", "not_archive.bin", "huf", "-q"], capture_output=True, stdin=subprocess.DEVNULL, env=env)
             if res.returncode != 0:
                 log_pass("CLI Convert Rejects Non-TZAM Input")
             else:
@@ -611,7 +620,7 @@ def run_tests(keep_dir=False):
 
         # Unarch non-TZAM input should fail clearly
         try:
-            res = subprocess.run([sys.executable, script_path, "unarch", "not_archive.bin", "-pth", "out_bad", "-q"], capture_output=True, env=env)
+            res = subprocess.run([sys.executable, script_path, "unarch", "not_archive.bin", "-pth", "out_bad", "-q"], capture_output=True, stdin=subprocess.DEVNULL, env=env)
             if res.returncode != 0:
                 log_pass("CLI Unarch Rejects Non-TZAM Input")
             else:
@@ -622,7 +631,7 @@ def run_tests(keep_dir=False):
         # Password file with control chars should be rejected
         try:
             with open("badpwd.txt", "wb") as f: f.write(b"abc\r\n")
-            res = subprocess.run([sys.executable, script_path, "enc", "huf8", "test_text.txt", "-o", "badpwd.enc", "-pf", "badpwd.txt", "-q"], capture_output=True, env=env)
+            res = subprocess.run([sys.executable, script_path, "enc", "huf8", "test_text.txt", "-o", "badpwd.enc", "-pf", "badpwd.txt", "-q"], capture_output=True, stdin=subprocess.DEVNULL, env=env)
             if res.returncode != 0:
                 log_pass("CLI Rejects Control Chars In Password File")
             else:
@@ -633,11 +642,11 @@ def run_tests(keep_dir=False):
         for cmd, name in cli_tests:
             try:
                 if "Missing" in name:
-                    res = subprocess.run([sys.executable, script_path] + cmd, capture_output=True, env=env)
+                    res = subprocess.run([sys.executable, script_path] + cmd, capture_output=True, stdin=subprocess.DEVNULL, env=env)
                     if res.returncode != 0: log_pass(name)
                     else: log_fail(name, "Expected non-zero exit code")
                 else:
-                    subprocess.run([sys.executable, script_path] + cmd, check=True, capture_output=True, env=env)
+                    subprocess.run([sys.executable, script_path] + cmd, check=True, capture_output=True, stdin=subprocess.DEVNULL, env=env)
                     log_pass(name)
             except Exception as e:
                 log_fail(name, f"Command failed: {' '.join(cmd)}")

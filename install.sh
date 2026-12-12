@@ -10,7 +10,7 @@ SRC_DIR="${1:-.}"
 LOCAL_BIN="$HOME/.local/bin"
 SYSTEM_BIN="/usr/local/bin"
 
-FILES=("hufcrypt.py" "utils.py" "huf.py" "huf6.py" "huf7.py" "huf8.py" "compressor.py" "arch.py" "tester.py")
+FILES=("hufcrypt.py" "utils.py" "huf.py" "huf6.py" "huf7.py" "huf8.py" "compressor.py" "arch.py" "tester.py" "tui.py")
 
 echo -e "${CYAN}=== HUFCRYPT Installer ===${NC}"
 

@@ -68,17 +68,22 @@ def bits_to_tree(bits, pos=0):
         else:
             raise ValueError("Invalid Huffman tree")
 
-def bits_from_bytes(data): return "".join(f"{b:08b}" for b in data)
+def bits_from_bytes(data):
+    if not data:
+        return ""
+    return f"{int.from_bytes(data, 'big'):0{len(data) * 8}b}"
 
 def bytes_from_bits(bits):
-    if not bits: return b""
-    out = bytearray()
-    for i in range(0, len(bits), 8):
-        chunk = bits[i:i + 8]
-        out.append(int(chunk + "0" * (8 - len(chunk)), 2))
-    return bytes(out)
+    if not bits:
+        return b""
+    pad = (8 - len(bits) % 8) % 8
+    if pad:
+        bits = bits + "0" * pad
+    return int(bits, 2).to_bytes(len(bits) // 8, "big")
 
 def compress_stream(in_fileobj, out_fileobj, quiet=False):
+    total_size = utils.get_stream_size(in_fileobj)
+    processed = 0
     out_fileobj.write(MAGIC)
     while True:
         chunk = in_fileobj.read(CHUNK_SIZE)
@@ -89,22 +94,24 @@ def compress_stream(in_fileobj, out_fileobj, quiet=False):
         huff_bits = "".join(codes[b] for b in chunk)
         
         tree_bits = tree_to_bits(tree)
-        tree_padded = tree_bits + "0" * ((8 - len(tree_bits) % 8) % 8)
-        tree_bytes = bytes_from_bits(tree_padded)
-        
-        huff_padded = huff_bits + "0" * ((8 - len(huff_bits) % 8) % 8)
-        huff_bytes = bytes_from_bits(huff_padded)
+        tree_bytes = bytes_from_bits(tree_bits)
+        huff_bytes = bytes_from_bits(huff_bits)
         
         out_fileobj.write(struct.pack(">I", len(chunk)))
         out_fileobj.write(struct.pack(">I", len(tree_bits)))
         out_fileobj.write(struct.pack(">I", len(huff_bits)))
         out_fileobj.write(tree_bytes)
         out_fileobj.write(huff_bytes)
+
+        processed += len(chunk)
+        if total_size > 0:
+            utils.progress("Compressing", processed, total_size, quiet)
         
     out_fileobj.write(struct.pack(">I", 0))
-    if not quiet: utils.progress("Compressed", 100, 100, quiet)
+    utils.progress("Compressed", 100, 100, quiet)
 
 def decompress_stream(in_fileobj, out_fileobj, quiet=False):
+    total_size = utils.get_stream_size(in_fileobj)
     magic = in_fileobj.read(4)
     if magic != MAGIC: raise ValueError("Invalid HUFS signature")
     
@@ -161,6 +168,12 @@ def decompress_stream(in_fileobj, out_fileobj, quiet=False):
         try:
             for bit in huff_bits:
                 if not isinstance(node, tuple):
+                    if isinstance(node, int):
+                        out.append(node)
+                        node = tree
+                        if len(out) == chunk_size:
+                            break
+                        continue
                     raise ValueError("Invalid HUFS tree traversal")
                 node = node[0] if bit == "0" else node[1]
                 if isinstance(node, int):
@@ -175,9 +188,14 @@ def decompress_stream(in_fileobj, out_fileobj, quiet=False):
         if len(out) != chunk_size:
             raise ValueError("Invalid HUFS payload")
         out_fileobj.write(out)
+        if total_size > 0 and hasattr(in_fileobj, "tell"):
+            try:
+                utils.progress("Decompressing", in_fileobj.tell(), total_size, quiet)
+            except Exception:
+                pass
     if not terminated:
         raise ValueError("Truncated HUFS stream (missing terminator)")
     extra = in_fileobj.read(1)
     if extra:
         raise ValueError("Invalid HUFS stream (trailing data)")
-    if not quiet: utils.progress("Decompressed", 100, 100, quiet)
+    utils.progress("Decompressed", 100, 100, quiet)

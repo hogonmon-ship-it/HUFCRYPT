@@ -3,6 +3,7 @@ import sys
 import struct
 import hashlib
 import hmac
+import utils
 try:
     import zstandard as zstd
 except ImportError:
@@ -70,6 +71,7 @@ def _wipe_key(key):
 
 def encrypt_huf8_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
     _require_deps()
+    total_size = utils.get_stream_size(in_fileobj)
     first_chunk = in_fileobj.read(CHUNK_SIZE)
     if not first_chunk:
         raise ValueError("Empty input")
@@ -90,14 +92,24 @@ def encrypt_huf8_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
 
     encryptor = Cipher(algorithms.AES(aes_key), modes.CTR(nonce)).encryptor()
 
+    processed = 0
     chunk = first_chunk
     while chunk:
         ciphertext = encryptor.update(chunk)
         out_fileobj.write(ciphertext)
         h.update(ciphertext)
+        processed += len(chunk)
+        if total_size > 0:
+            utils.progress("Encrypting", processed, total_size, quiet)
         chunk = in_fileobj.read(CHUNK_SIZE)
 
+    final = encryptor.finalize()
+    if final:
+        out_fileobj.write(final)
+        h.update(final)
+
     out_fileobj.write(h.digest())
+    utils.progress("Encrypted", 100, 100, quiet)
 
     _wipe_key(master_key)
     _wipe_key(aes_key)
@@ -176,6 +188,7 @@ def decrypt_huf8_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
     # Pass 2: decrypt after authentication.
     in_fileobj.seek(84)
     remaining = total_size - 84 - TAG_LEN
+    processed = 0
     decryptor = Cipher(algorithms.AES(aes_key), modes.CTR(nonce)).decryptor()
     while remaining > 0:
         chunk = in_fileobj.read(min(CHUNK_SIZE, remaining))
@@ -184,6 +197,12 @@ def decrypt_huf8_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
             raise ValueError("Truncated file")
         out_fileobj.write(decryptor.update(chunk))
         remaining -= len(chunk)
+        processed += len(chunk)
+        utils.progress("Decrypting", processed, cipher_size, quiet)
+    final = decryptor.finalize()
+    if final:
+        out_fileobj.write(final)
+    utils.progress("Decrypted", 100, 100, quiet)
 
     _wipe_key(master_key)
     _wipe_key(aes_key)
@@ -191,6 +210,7 @@ def decrypt_huf8_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=Fa
 
 def encrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet=False):
     _require_deps(need_zstd=True)
+    total_size = utils.get_stream_size(in_fileobj)
     first_chunk = in_fileobj.read(CHUNK_SIZE)
     if not first_chunk:
         raise ValueError("Empty input")
@@ -201,14 +221,7 @@ def encrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
     mac_key = hkdf_expand(master_key, b"HUF8-MAC-KEY")
     
     commitment = hashlib.blake2b(aes_key, digest_size=32).digest()
-
-    h = hashlib.blake2b(digest_size=16)
-    h.update(first_chunk)
-    while chunk := in_fileobj.read(CHUNK_SIZE):
-        h.update(chunk)
-    nonce = h.digest()
-
-    in_fileobj.seek(0)
+    nonce = os.urandom(16)
 
     header = struct.pack(">4s16sIIII32s16s",
         magic_bytes, salt, TIME_COST, MEM_COST, PARALLELISM, 0, commitment, nonce)
@@ -221,12 +234,18 @@ def encrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
     cctx = zstd.ZstdCompressor(level=3)
     compressor = cctx.compressobj()
 
-    while chunk := in_fileobj.read(CHUNK_SIZE):
+    processed = 0
+    chunk = first_chunk
+    while chunk:
         comp_chunk = compressor.compress(chunk)
         if comp_chunk:
             ciphertext = encryptor.update(comp_chunk)
             out_fileobj.write(ciphertext)
             h_mac.update(ciphertext)
+        processed += len(chunk)
+        if total_size > 0:
+            utils.progress("Encrypting", processed, total_size, quiet)
+        chunk = in_fileobj.read(CHUNK_SIZE)
 
     comp_flush = compressor.flush()
     if comp_flush:
@@ -234,7 +253,13 @@ def encrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
         out_fileobj.write(ciphertext)
         h_mac.update(ciphertext)
 
+    final = encryptor.finalize()
+    if final:
+        out_fileobj.write(final)
+        h_mac.update(final)
+
     out_fileobj.write(h_mac.digest())
+    utils.progress("Encrypted", 100, 100, quiet)
 
     _wipe_key(master_key)
     _wipe_key(aes_key)
@@ -303,6 +328,7 @@ def decrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
     # Pass 2: decrypt + decompress after authentication.
     in_fileobj.seek(84)
     remaining = total_size - 84 - TAG_LEN
+    processed = 0
     decryptor = Cipher(algorithms.AES(aes_key), modes.CTR(nonce)).decryptor()
     dctx = zstd.ZstdDecompressor()
     decompressor = dctx.decompressobj()
@@ -318,6 +344,8 @@ def decrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
                 if out:
                     out_fileobj.write(out)
             remaining -= len(chunk)
+            processed += len(chunk)
+            utils.progress("Decrypting", processed, cipher_size, quiet)
 
         final_decrypted = decryptor.finalize()
         if final_decrypted:
@@ -327,6 +355,7 @@ def decrypt_huf8pro_stream(in_fileobj, out_fileobj, password, magic_bytes, quiet
         tail = decompressor.flush()
         if tail:
             out_fileobj.write(tail)
+        utils.progress("Decrypted", 100, 100, quiet)
     except ValueError:
         _wipe_key(master_key); _wipe_key(aes_key); _wipe_key(mac_key)
         raise

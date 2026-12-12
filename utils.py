@@ -9,6 +9,7 @@ import shutil
 import time
 import threading
 import contextlib
+import re
 
 sys.dont_write_bytecode = True  # Отключаем __pycache__
 
@@ -29,6 +30,53 @@ C_BOLD = "\033[1m"
 
 CURSES_WINDOW = None
 MONITOR_RECT = None
+
+# TUI hooks: when TUI_MODE is True, terminal ANSI output is suppressed and
+# progress/log events are routed to the registered callbacks.
+TUI_MODE = False
+PROGRESS_CALLBACK = None
+LOG_CALLBACK = None
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+def _truncate_ansi(text, max_visible):
+    """Truncate string to max_visible printable chars without breaking ANSI codes."""
+    if max_visible <= 0:
+        return ""
+    out = []
+    visible = 0
+    pos = 0
+    for m in _ANSI_RE.finditer(text):
+        chunk = text[pos:m.start()]
+        if visible + len(chunk) >= max_visible:
+            out.append(chunk[:max_visible - visible])
+            visible = max_visible
+            break
+        out.append(chunk)
+        visible += len(chunk)
+        out.append(m.group(0))
+        pos = m.end()
+    else:
+        chunk = text[pos:]
+        if visible < max_visible:
+            out.append(chunk[:max_visible - visible])
+    res = "".join(out)
+    if "\033[" in res and not res.endswith(C_RESET):
+        res += C_RESET
+    return res
+
+def get_stream_size(fileobj):
+    """Return total byte size of a seekable stream, or 0 if unknown."""
+    if not hasattr(fileobj, "tell") or not hasattr(fileobj, "seek"):
+        return 0
+    try:
+        cur = fileobj.tell()
+        fileobj.seek(0, 2)
+        size = fileobj.tell()
+        fileobj.seek(cur)
+        return size
+    except Exception:
+        return 0
 
 _monitor_running = False
 _monitor_thread = None
@@ -145,10 +193,10 @@ def _monitor_loop():
             proc_ram_gb = _get_process_ram_mb() / 1024.0
             
             cols, _ = shutil.get_terminal_size((80, 20))
-            width = min(35, max(15, cols - 40)) 
+            width = min(35, max(10, cols - 28)) 
             
-            cpu_str = _format_htop_bar("CPU", proc_cpu, sys_cpu, 100, "%", width)[:cols-1]
-            ram_str = _format_htop_bar("RAM", proc_ram_gb, sys_ram_gb, sys_total_gb, "GB", width)[:cols-1]
+            cpu_str = _truncate_ansi(_format_htop_bar("CPU", proc_cpu, sys_cpu, 100, "%", width), cols - 1)
+            ram_str = _truncate_ansi(_format_htop_bar("RAM", proc_ram_gb, sys_ram_gb, sys_total_gb, "GB", width), cols - 1)
             
             # \033[2A поднимает на 2 строки вверх, \r сбрасывает каретку в начало
             sys.stderr.write("\033[2A\r")
@@ -162,7 +210,7 @@ def _monitor_loop():
 @contextlib.contextmanager
 def monitor():
     global _monitor_running, _monitor_thread
-    if _monitor_running or not sys.stderr.isatty():
+    if TUI_MODE or _monitor_running or not sys.stderr.isatty():
         yield
         return
         
@@ -189,6 +237,8 @@ def monitor():
         sys.stderr.flush()
 
 def supports_color():
+    if os.environ.get("HUFCRYPT_FORCE_COLOR") == "1" or os.environ.get("FORCE_COLOR") == "1":
+        return True
     return sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
 
 def colorize(text, color):
@@ -217,16 +267,26 @@ def progress(label, current, total, quiet=False):
     if quiet:
         return
         
-    pct = 100 if total == 0 else min(100, int(current * 100 / total))
+    pct = 100 if total <= 0 else min(100, int(current * 100 / total))
+
+    if PROGRESS_CALLBACK is not None:
+        try:
+            PROGRESS_CALLBACK(label, current, total, pct)
+        except Exception:
+            pass
+        if TUI_MODE:
+            return
+    if TUI_MODE:
+        return
     
     if _monitor_running:
         cols, _ = shutil.get_terminal_size((80, 20))
-        bar_len = min(35, max(10, cols - 25))
+        bar_len = min(35, max(10, cols - len(label) - 12))
         filled = int(bar_len * pct / 100)
         
         # Возвращаем белый цвет и квадраты (полный блок и средняя тень)
         bar_p = f"{C_WHITE}{'█' * filled}{C_GRAY}{'░' * (bar_len - filled)}{C_RESET}"
-        prog_str = f" {label} [{bar_p}] {pct:3d}%"[:cols-1]
+        prog_str = _truncate_ansi(f" {label} [{bar_p}] {pct:3d}%", cols - 1)
         
         with _monitor_lock:
             sys.stderr.write(f"\r{prog_str}\033[K")
@@ -261,13 +321,25 @@ def progress(label, current, total, quiet=False):
     if pct >= 100:
         sys.stderr.write("\n")
 
+def _emit_log(level, msg):
+    if LOG_CALLBACK is not None:
+        try:
+            LOG_CALLBACK(level, msg)
+        except Exception:
+            pass
+    return TUI_MODE
+
 def print_step(step, total, msg):
     text = f"[{step}/{total}] {msg}"
+    if _emit_log("INFO", text):
+        return
     if _curses_print(text, 4):
         return
     print(f"{C_CYAN}[{step}/{total}]{C_RESET} {msg}")
 
 def print_error(msg):
+    if _emit_log("ERROR", msg):
+        return
     width = 56
     if not _curses_print(f"ERROR: {msg}", 4):
         print(f"\n{C_RED}+-- [ ERROR ] -----------------------------------------+{C_RESET}")
@@ -276,10 +348,14 @@ def print_error(msg):
         print(f"{C_RED}+-----------------------------------------------------+{C_RESET}\n")
 
 def print_success(msg):
+    if _emit_log("OK", msg):
+        return
     if not _curses_print(f"SUCCESS: {msg}", 4):
         print(f"\n{C_GREEN}[+] {msg}{C_RESET}")
 
 def print_warning(msg):
+    if _emit_log("WARN", msg):
+        return
     if not _curses_print(f"WARNING: {msg}", 5):
         print(f"\n{C_YELLOW}[!] {msg}{C_RESET}")
 
