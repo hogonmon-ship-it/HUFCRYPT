@@ -19,8 +19,8 @@ import arch
 import compressor
 import tester
 
-VERSION = "v0.2.5"
-BUILD = "151"
+VERSION = "v0.2.6"
+BUILD = "153"
 DISPLAY_VERSION = f"{VERSION} (BUILD {BUILD})"
 
 ENCRYPTED_FORMATS = ["huf6", "huf6m", "huf6o", "huf6mo", "huf7", "huf7m", "huf7o", "huf7mo", "huf8", "huf8pro"]
@@ -396,7 +396,7 @@ def cmd_unarch(args):
         base_name = os.path.basename(args.input)
         for ext in [".tzam.enc", ".tzam"]:
             if base_name.endswith(ext): base_name = base_name[:-len(ext)]; break
-        out_dir = base_name
+        out_dir = base_name or "extracted"
     
     try:
         if not os.path.exists(out_dir): os.makedirs(out_dir, exist_ok=True)

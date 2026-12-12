@@ -2,3 +2,4 @@ argon2-cffi>=21.1.0
 cryptography>=38.0.0
 zstandard>=0.18.0
 py7zr>=0.20.0
+paramiko>=3.0.0

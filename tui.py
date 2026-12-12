@@ -33,7 +33,7 @@ COMP_ALGOS = ["xz", "zst", "gz", "huf", "7z"]
 _TEST_PROGRESS_RE = re.compile(r"\((\d+)\)\s*$")
 _ANSI_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 _NON_SGR_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-LN-Za-ln-z]")
-_EXPECTED_TESTS = 131
+_EXPECTED_TESTS = 158
 
 
 def _resolve_app_module(app_mod=None):
@@ -1191,7 +1191,7 @@ class HufcryptTUI:
         self.running = False
 
     def _handle_menu_key(self, ch):
-        if ch in (ord("q"), ord("Q")):
+        if ch in (ord("q"), ord("Q"), ord("й"), ord("Й"), 17):
             self._request_quit()
             return
         self._quit_confirm = False
@@ -1241,7 +1241,8 @@ class HufcryptTUI:
                 self._draw()
 
                 try:
-                    ch = self.stdscr.getch()
+                    key = self.stdscr.get_wch()
+                    ch = ord(key) if isinstance(key, str) and len(key) == 1 else (key if isinstance(key, int) else -1)
                 except curses.error:
                     ch = -1
 

@@ -35,14 +35,20 @@ def run_tests(keep_dir=False):
     orig_dir = os.getcwd()
     os.chdir(test_dir)
     
-    script_path = os.path.join(orig_dir, "hufcrypt.py")
-    if not os.path.exists(script_path):
-        mod_dir = os.path.dirname(os.path.abspath(__file__))
-        for cand in ("hufcrypt.py", "hufcrypt"):
-            p = os.path.join(mod_dir, cand)
-            if os.path.exists(p):
-                script_path = p
-                break
+    mod_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(mod_dir, "hufcrypt.py"),
+        os.path.join(mod_dir, "hufcrypt"),
+        os.path.abspath(sys.argv[0]) if sys.argv else "",
+        os.path.join(orig_dir, "hufcrypt.py"),
+    ]
+    script_path = None
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            script_path = cand
+            break
+    if not script_path:
+        script_path = shutil.which("hufcrypt") or "hufcrypt"
     
     passed = 0
     failed = 0
@@ -662,6 +668,141 @@ def run_tests(keep_dir=False):
         if os.path.exists("cli4.enc.password.txt"):
             log_pass("CLI Random Password File Created")
         else: log_fail("CLI Random Password File", "Missing")
+
+        # =================================================================
+        print(f"\n{utils.colorize('7. HCFM File Manager, Nano Compiler & SFTP', utils.C_CYAN)}")
+        hcfm_script = None
+        for cand in (os.path.join(mod_dir, "hcfm.py"), os.path.join(mod_dir, "hcfm")):
+            if os.path.isfile(cand):
+                hcfm_script = cand
+                break
+
+        if not hcfm_script:
+            log_skip("HCFM Suite", "hcfm script not found")
+        else:
+            def run_hcfm(*hargs):
+                return subprocess.run(
+                    [sys.executable, hcfm_script, *hargs],
+                    capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env
+                )
+
+            # Version
+            res = run_hcfm("-v")
+            log_pass("HCFM Version Check") if (res.returncode == 0 and "HCFM" in res.stdout) else log_fail("HCFM Version Check", res.stderr)
+
+            # mkcd + touch + go + tree + cat
+            res = run_hcfm("mkcd", "fm_box/sub")
+            log_pass("HCFM mkcd") if (res.returncode == 0 and os.path.isdir("fm_box/sub")) else log_fail("HCFM mkcd", res.stderr)
+
+            res = run_hcfm("touch", "fm_box/sub/hello.txt", "-t", "line1\nhello_hcfm\nline3\n")
+            log_pass("HCFM touch") if (res.returncode == 0 and os.path.isfile("fm_box/sub/hello.txt")) else log_fail("HCFM touch", res.stderr)
+
+            res = run_hcfm("go", "fm_box", "-t")
+            log_pass("HCFM go + tree") if (res.returncode == 0 and "hello.txt" in res.stdout) else log_fail("HCFM go + tree", res.stderr)
+
+            res = run_hcfm("cat", "fm_box/sub/hello.txt", "-n")
+            log_pass("HCFM cat (-n)") if (res.returncode == 0 and "hello_hcfm" in res.stdout) else log_fail("HCFM cat (-n)", res.stderr)
+
+            # find + grep + info + du
+            res = run_hcfm("find", "*hello*", "fm_box")
+            log_pass("HCFM find") if (res.returncode == 0 and "hello.txt" in res.stdout) else log_fail("HCFM find", res.stderr)
+
+            res = run_hcfm("grep", "hello_hcfm", "fm_box")
+            log_pass("HCFM grep") if (res.returncode == 0 and "hello_hcfm" in res.stdout) else log_fail("HCFM grep", res.stderr)
+
+            res = run_hcfm("info", "fm_box/sub/hello.txt")
+            log_pass("HCFM info + hashes") if (res.returncode == 0 and "SHA256" in res.stdout) else log_fail("HCFM info + hashes", res.stderr)
+
+            res = run_hcfm("du", "fm_box")
+            log_pass("HCFM du") if (res.returncode == 0 and "TOTAL" in res.stdout) else log_fail("HCFM du", res.stderr)
+
+            # cp + mv + rm
+            res = run_hcfm("cp", "fm_box/sub/hello.txt", "fm_box/copy.txt")
+            log_pass("HCFM cp") if (res.returncode == 0 and os.path.isfile("fm_box/copy.txt")) else log_fail("HCFM cp", res.stderr)
+
+            res = run_hcfm("mv", "fm_box/copy.txt", "fm_box/moved.txt")
+            log_pass("HCFM mv") if (res.returncode == 0 and os.path.isfile("fm_box/moved.txt")) else log_fail("HCFM mv", res.stderr)
+
+            res = run_hcfm("rm", "fm_box/moved.txt")
+            log_pass("HCFM rm") if (res.returncode == 0 and not os.path.exists("fm_box/moved.txt")) else log_fail("HCFM rm", res.stderr)
+
+            # HUFCRYPT compatibility: enc, smart cat on encrypted file, dec, pack/unpack tzam & zip
+            res = run_hcfm("enc", "huf8pro", "fm_box/sub/hello.txt", "-o", "fm_secret.enc", "-p", "fmpwd", "-q")
+            log_pass("HCFM enc (huf8pro)") if (res.returncode == 0 and os.path.isfile("fm_secret.enc")) else log_fail("HCFM enc (huf8pro)", res.stderr)
+
+            res = run_hcfm("cat", "fm_secret.enc", "-p", "fmpwd")
+            log_pass("HCFM smart cat (encrypted)") if (res.returncode == 0 and "hello_hcfm" in res.stdout) else log_fail("HCFM smart cat (encrypted)", res.stderr)
+
+            res = run_hcfm("dec", "fm_secret.enc", "-o", "fm_secret.dec", "-p", "fmpwd", "-q")
+            ok_dec = (res.returncode == 0 and os.path.isfile("fm_secret.dec") and "hello_hcfm" in open("fm_secret.dec", "r", encoding="utf-8").read())
+            log_pass("HCFM dec") if ok_dec else log_fail("HCFM dec", res.stderr)
+
+            res = run_hcfm("pack", "fm_box", "-t", "tzam", "-f", "huf8pro", "-o", "fm_box.tzam.enc", "-p", "fmpwd", "-q")
+            log_pass("HCFM pack (tzam)") if (res.returncode == 0 and os.path.isfile("fm_box.tzam.enc")) else log_fail("HCFM pack (tzam)", res.stderr)
+
+            res = run_hcfm("unpack", "fm_box.tzam.enc", "-o", "fm_unpacked_tzam", "-p", "fmpwd", "-q")
+            log_pass("HCFM unpack (tzam)") if (res.returncode == 0 and os.path.isfile("fm_unpacked_tzam/fm_box/sub/hello.txt")) else log_fail("HCFM unpack (tzam)", res.stderr)
+
+            res = run_hcfm("pack", "fm_box", "-t", "zip", "-o", "fm_box.zip")
+            log_pass("HCFM pack (zip)") if (res.returncode == 0 and os.path.isfile("fm_box.zip")) else log_fail("HCFM pack (zip)", res.stderr)
+
+            res = run_hcfm("unpack", "fm_box.zip", "-o", "fm_unpacked_zip")
+            log_pass("HCFM unpack (zip)") if (res.returncode == 0 and os.path.isfile("fm_unpacked_zip/fm_box/sub/hello.txt")) else log_fail("HCFM unpack (zip)", res.stderr)
+
+            # Nano Compiler: Python, C, C++, Rust (skip if missing), Custom command
+            with open("prog.py", "w") as f: f.write("print('PY_OK_42')\n")
+            res = run_hcfm("run", "prog.py", "-l", "python", "-q")
+            log_pass("HCFM Compiler (Python)") if (res.returncode == 0 and "PY_OK_42" in res.stdout) else log_fail("HCFM Compiler (Python)", res.stderr)
+
+            if shutil.which("gcc"):
+                with open("prog.c", "w") as f: f.write('#include <stdio.h>\nint main(){printf("C_OK_42\\n");return 0;}\n')
+                res = run_hcfm("run", "prog.c", "-l", "c", "-q")
+                log_pass("HCFM Compiler (C/gcc)") if (res.returncode == 0 and "C_OK_42" in res.stdout) else log_fail("HCFM Compiler (C/gcc)", res.stderr)
+            else:
+                log_skip("HCFM Compiler (C/gcc)", "gcc not installed")
+
+            if shutil.which("g++"):
+                with open("prog.cpp", "w") as f: f.write('#include <iostream>\nint main(){std::cout<<"CPP_OK_42\\n";return 0;}\n')
+                res = run_hcfm("run", "prog.cpp", "-l", "cpp", "-q")
+                log_pass("HCFM Compiler (C++/g++)") if (res.returncode == 0 and "CPP_OK_42" in res.stdout) else log_fail("HCFM Compiler (C++/g++)", res.stderr)
+            else:
+                log_skip("HCFM Compiler (C++/g++)", "g++ not installed")
+
+            if shutil.which("rustc"):
+                with open("prog.rs", "w") as f: f.write('fn main(){println!("RS_OK_42");}\n')
+                res = run_hcfm("run", "prog.rs", "-l", "rust", "-q")
+                log_pass("HCFM Compiler (Rust)") if (res.returncode == 0 and "RS_OK_42" in res.stdout) else log_fail("HCFM Compiler (Rust)", res.stderr)
+            else:
+                log_skip("HCFM Compiler (Rust)", "rustc not installed")
+
+            res = run_hcfm("run", "prog.py", "--cmd", "python3 -c \"print('CUSTOM_CMD_OK')\"", "-q")
+            log_pass("HCFM Custom Compile Command") if (res.returncode == 0 and "CUSTOM_CMD_OK" in res.stdout) else log_fail("HCFM Custom Compile Command", res.stderr)
+
+            # SFTP spec parser check
+            try:
+                import hcfm_sftp
+                u, h, pt, rp = hcfm_sftp.parse_remote_spec("alice@10.0.0.5:2222:/srv/data")
+                ok_spec = (u == "alice" and h == "10.0.0.5" and pt == 2222 and rp == "/srv/data")
+                log_pass("HCFM SFTP Spec Parser") if ok_spec else log_fail("HCFM SFTP Spec Parser", f"Got {(u,h,pt,rp)}")
+            except Exception as e:
+                log_fail("HCFM SFTP Spec Parser", str(e))
+
+            # ZIP symlink rejection in hcfm unpack
+            try:
+                import zipfile as _zf
+                with _zf.ZipFile("evil_sym.zip", "w") as zf:
+                    zi = _zf.ZipInfo("sym_link")
+                    zi.create_system = 3
+                    zi.external_attr = (0o120777 << 16)
+                    zf.writestr(zi, "/etc/passwd")
+                res = run_hcfm("unpack", "evil_sym.zip", "-o", "evil_sym_out")
+                log_pass("HCFM ZIP Symlink Rejected") if res.returncode != 0 else log_fail("HCFM ZIP Symlink Rejected", "Accepted symlink in zip")
+            except Exception as e:
+                log_fail("HCFM ZIP Symlink Rejected", str(e))
+
+            # Custom compile command with literal braces (e.g. Python dict / awk)
+            res = run_hcfm("run", "prog.py", "--cmd", "python3 -c \"d={'ok':1}; print(d['ok'])\"", "-q")
+            log_pass("HCFM Compile Literal Braces Safe") if (res.returncode == 0 and "1" in res.stdout) else log_fail("HCFM Compile Literal Braces Safe", res.stderr)
 
     finally:
         stop_sampling = True
